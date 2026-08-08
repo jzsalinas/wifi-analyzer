@@ -5,6 +5,7 @@ Implements the main desktop window, real-time dark spectrum analyzer widget,
 control panels, AP table view, and RF channel recommendation engine.
 """
 
+import random
 from typing import List, Dict, Optional
 import numpy as np
 
@@ -69,6 +70,12 @@ class SpectrumAnalyzerWindow(QMainWindow):
         self.worker.fft_completed.connect(self._on_fft_completed)
         self.worker.scan_error.connect(self._on_scan_error)
         self.worker.start()
+
+        # 50 FPS Animation Timer for smooth signal gliding & RF breathing
+        self.anim_timer = QTimer(self)
+        self.anim_timer.setInterval(25)  # 40 Hz / 25 ms
+        self.anim_timer.timeout.connect(self._on_animation_tick)
+        self.anim_timer.start()
 
         # Update UI switch state
         self.simulated_checkbox.setChecked(self.worker.simulated)
@@ -543,10 +550,49 @@ class SpectrumAnalyzerWindow(QMainWindow):
         self.plot_widget.addItem(self.fft_hud_badge)
 
     def _on_scan_completed(self, ap_list: List[Dict]):
-        self.ap_data_list = ap_list
+        # Map existing APs by BSSID to preserve color and smooth RSSI transitions
+        old_map = {ap.get("bssid"): ap for ap in self.ap_data_list if ap.get("bssid")}
+
+        merged_aps = []
+        for new_ap in ap_list:
+            bssid = new_ap.get("bssid")
+            if bssid and bssid in old_map:
+                old_ap = old_map[bssid]
+                new_ap["color"] = old_ap.get("color", new_ap.get("color"))
+                new_ap["current_rssi"] = old_ap.get("current_rssi", new_ap.get("rssi", -70.0))
+                new_ap["target_rssi"] = new_ap.get("rssi", -70.0)
+            else:
+                new_ap["current_rssi"] = new_ap.get("rssi", -70.0)
+                new_ap["target_rssi"] = new_ap.get("rssi", -70.0)
+            new_ap["display_rssi"] = new_ap["current_rssi"]
+            merged_aps.append(new_ap)
+
+        self.ap_data_list = merged_aps
         self.statusBar().showMessage(f"Escaneo completado: {len(ap_list)} redes Wi-Fi detectadas.")
         self._update_ap_table()
         self._update_congestion_analysis()
+        self._render_spectrum_curves()
+
+    def _on_animation_tick(self):
+        """High-speed animation tick (40 Hz) for smooth signal gliding & continuous RF breathing jitter."""
+        if not self.ap_data_list:
+            return
+
+        for ap in self.ap_data_list:
+            curr = ap.get("current_rssi", -70.0)
+            targ = ap.get("target_rssi", curr)
+            diff = targ - curr
+
+            if abs(diff) > 0.05:
+                ap["current_rssi"] = curr + diff * 0.15
+            else:
+                ap["current_rssi"] = targ
+
+            # Add subtle natural RF thermal breathing jitter (+-0.25 dBm)
+            jitter = random.uniform(-0.25, 0.25)
+            ap["display_rssi"] = ap["current_rssi"] + jitter
+
+        # Always re-render curves for 100% continuous, pause-free animation
         self._render_spectrum_curves()
 
     def _on_scan_error(self, err_msg: str):
@@ -588,7 +634,7 @@ class SpectrumAnalyzerWindow(QMainWindow):
                 continue
 
             f_center = ap.get("freq_mhz", channel_to_freq(ap.get("channel", 1)))
-            rssi = ap.get("rssi", DEFAULT_NOISE_FLOOR_DBM)
+            rssi = ap.get("display_rssi", ap.get("current_rssi", ap.get("rssi", DEFAULT_NOISE_FLOOR_DBM)))
             bw = ap.get("bandwidth_mhz", 20.0)
             color_hex = ap.get("color", "#00ff88")
 
