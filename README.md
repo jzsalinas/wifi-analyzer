@@ -72,7 +72,7 @@ $$N = k \cdot T \cdot B$$
 
 1. **Clonar o descargar el repositorio**:
    ```bash
-   git clone https://github.com/tu-usuario/wifi-analyzer.git
+   git clone https://github.com/jzsalinas/wifi-analyzer.git
    cd wifi-analyzer
    ```
 
