@@ -466,6 +466,7 @@ class SpectrumAnalyzerWindow(QMainWindow):
     def _on_band_changed(self, index: int):
         bands = ["2.4GHz", "5GHz", "Dual"]
         self.current_band = bands[index]
+        self.worker.set_intel_fft_enabled(self.intel_btn.isChecked(), self.current_band)
         self._update_plot_axis_limits()
         self._apply_table_filter()
 
