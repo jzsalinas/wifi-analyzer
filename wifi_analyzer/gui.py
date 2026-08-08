@@ -25,9 +25,11 @@ from wifi_analyzer.rf_math import (
 )
 from wifi_analyzer.scanner import ScanWorker, convert_dbm_to_percent, LinuxIntelSpectralScanner
 
-# Configure PyQtGraph global options for dark theme
+# Configure PyQtGraph global options for dark theme & OpenGL GPU acceleration
 pg.setConfigOption("background", "#090b10")
 pg.setConfigOption("foreground", "#d0d4e4")
+pg.setConfigOption("useOpenGL", True)
+pg.setConfigOption("enableExperimental", True)
 pg.setConfigOptions(antialias=True)
 
 
@@ -288,10 +290,11 @@ class SpectrumAnalyzerWindow(QMainWindow):
 
         row2_layout.addWidget(QLabel("Intervalo:"))
         self.interval_spin = QDoubleSpinBox()
-        self.interval_spin.setRange(1.0, 10.0)
-        self.interval_spin.setSingleStep(0.5)
+        self.interval_spin.setRange(0.1, 10.0)
+        self.interval_spin.setSingleStep(0.1)
+        self.interval_spin.setDecimals(1)
         self.interval_spin.setSuffix(" s")
-        self.interval_spin.setValue(3.0)
+        self.interval_spin.setValue(1.0)
         self.interval_spin.valueChanged.connect(self._on_interval_changed)
         row2_layout.addWidget(self.interval_spin)
 

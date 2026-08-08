@@ -608,7 +608,7 @@ class ScanWorker(QThread):
         self.scanner = get_available_scanner(force_simulated=simulated)
 
     def set_interval(self, interval_sec: float):
-        self.interval_sec = max(1.0, interval_sec)
+        self.interval_sec = max(0.05, interval_sec)
 
     def stop(self):
         self.running = False
@@ -628,11 +628,11 @@ class ScanWorker(QThread):
                 if self.running:
                     self.scan_error.emit(str(e))
 
-            # Sleep in small 0.1s steps, checking for stop signal or manual trigger
+            # Sleep in small 0.02s steps for smooth high-frequency response
             slept = 0.0
             self._trigger_flag = False
             while self.running and slept < self.interval_sec and not self._trigger_flag:
-                time.sleep(0.1)
-                slept += 0.1
+                time.sleep(0.02)
+                slept += 0.02
             self._trigger_flag = False
 
