@@ -1,0 +1,5 @@
+# Wi-Fi Spectrum Analyzer Simulator Dependencies
+PyQt6>=6.4.0
+pyqtgraph>=0.13.0
+numpy>=1.22.0
+pywifi>=1.1.12
