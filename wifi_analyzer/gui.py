@@ -905,6 +905,9 @@ class SpectrumAnalyzerWindow(QMainWindow):
             self.hud_label.setPos(freq_mhz, power_dbm)
 
     def closeEvent(self, event):
-        """Clean shutdown of background scan worker thread."""
+        """Clean shutdown of background scan worker thread and process termination."""
+        import os
+        self.anim_timer.stop()
         self.worker.stop()
         event.accept()
+        os._exit(0)

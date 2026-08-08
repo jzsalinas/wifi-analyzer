@@ -612,7 +612,9 @@ class ScanWorker(QThread):
 
     def stop(self):
         self.running = False
-        self.wait()
+        if not self.wait(300):
+            self.terminate()
+            self.wait(200)
 
     def run(self):
         last_beacon_scan = time.time()
