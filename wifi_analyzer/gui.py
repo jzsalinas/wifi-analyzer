@@ -683,6 +683,7 @@ class SpectrumAnalyzerWindow(QMainWindow):
 
     def _update_ap_table(self):
         """Populates AP Table Widget with latest scanned networks."""
+        self.table.setUpdatesEnabled(False)
         self.table.blockSignals(True)
         self.table.setRowCount(0)
 
@@ -727,6 +728,7 @@ class SpectrumAnalyzerWindow(QMainWindow):
             row += 1
 
         self.table.blockSignals(False)
+        self.table.setUpdatesEnabled(True)
         self.ap_count_label.setText(f"Redes detectadas: {row} (Total: {len(self.ap_data_list)})")
 
     def _apply_table_filter(self):

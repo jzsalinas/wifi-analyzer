@@ -623,9 +623,10 @@ class ScanWorker(QThread):
                     freqs, powers = self.intel_scanner.scan_fft(target_band=self.current_band)
                     self.fft_completed.emit(freqs, powers)
 
-                # 2. Heavy beacon scanning (Runs periodically every 3s or on manual trigger)
+                # 2. Heavy beacon scanning (Runs periodically or on manual trigger)
+                # Note: When FFT hardware mode is active, space out beacon scans to 15s so iw scan won't pause the PHY hardware
                 now = time.time()
-                beacon_interval = max(3.0, self.interval_sec)
+                beacon_interval = 15.0 if self.intel_fft_enabled else max(3.0, self.interval_sec)
                 if (now - last_beacon_scan >= beacon_interval) or self._trigger_flag:
                     self._trigger_flag = False
                     last_beacon_scan = now
