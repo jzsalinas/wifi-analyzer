@@ -615,24 +615,30 @@ class ScanWorker(QThread):
         self.wait()
 
     def run(self):
+        last_beacon_scan = time.time()
         while self.running:
             try:
-                aps = self.scanner.scan()
-                if self.running:
-                    self.scan_completed.emit(aps)
-
+                # 1. Non-blocking high-speed FFT hardware sweep (Runs on 0.05s-0.1s interval)
                 if self.intel_fft_enabled and self.running:
                     freqs, powers = self.intel_scanner.scan_fft(target_band=self.current_band)
                     self.fft_completed.emit(freqs, powers)
+
+                # 2. Heavy beacon scanning (Runs periodically every 3s or on manual trigger)
+                now = time.time()
+                beacon_interval = max(3.0, self.interval_sec)
+                if (now - last_beacon_scan >= beacon_interval) or self._trigger_flag:
+                    self._trigger_flag = False
+                    last_beacon_scan = now
+                    aps = self.scanner.scan()
+                    if self.running:
+                        self.scan_completed.emit(aps)
             except Exception as e:
                 if self.running:
                     self.scan_error.emit(str(e))
 
-            # Sleep in small 0.02s steps for smooth high-frequency response
+            # Sleep in tiny 0.01s increments up to target interval
             slept = 0.0
-            self._trigger_flag = False
             while self.running and slept < self.interval_sec and not self._trigger_flag:
-                time.sleep(0.02)
-                slept += 0.02
-            self._trigger_flag = False
+                time.sleep(0.01)
+                slept += 0.01
 
