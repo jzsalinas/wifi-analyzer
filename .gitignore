@@ -9,8 +9,37 @@ __pycache__/
 *$py.class
 *.so
 
+# Linux Kernel Module Build Artifacts
+*.ko
+*.o
+*.mod
+*.mod.c
+*.symvers
+*.order
+.tmp_versions/
+kernel_module/.*.cmd
+kernel_module/*.o
+kernel_module/*.ko
+kernel_module/*.mod
+kernel_module/*.mod.c
+kernel_module/*.symvers
+kernel_module/*.order
+kernel_module/Module.symvers
+kernel_module/modules.order
+
+# Private Security Keys
+MOK.priv
+MOK.der
+
+# Logs & Temporary Files
+*.log
+*.tmp
+
 # IDEs and OS
 .vscode/
 .idea/
 .DS_Store
 *.swp
+
+# AGENTS
+.agents/

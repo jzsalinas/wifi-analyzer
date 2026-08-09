@@ -25,6 +25,7 @@ from wifi_analyzer.rf_math import (
     CHANNELS_2_4GHZ, RECOMMENDED_5GHZ_CHANNELS, DEFAULT_NOISE_FLOOR_DBM
 )
 from wifi_analyzer.scanner import ScanWorker, convert_dbm_to_percent, LinuxIntelSpectralScanner
+from wifi_analyzer.sensing import WifiSensingEngine
 
 # Configure PyQtGraph global options for dark theme & OpenGL GPU acceleration
 pg.setConfigOption("background", "#090b10")
@@ -39,7 +40,7 @@ class SpectrumAnalyzerWindow(QMainWindow):
 
     def __init__(self, force_simulated: bool = False, scan_interval: float = 3.0):
         super().__init__()
-        self.setWindowTitle("Analizador de Espectro Wi-Fi Simulado - RF Spectrum Analyzer v1.0")
+        self.setWindowTitle("Analizador de Espectro Wi-Fi Simulado & Radar Pasivo CSI v1.0")
         self.resize(1280, 850)
         self.setMinimumSize(960, 640)
 
@@ -59,6 +60,10 @@ class SpectrumAnalyzerWindow(QMainWindow):
         self.fft_hud_badge = None
         self.selected_ap_bssid: Optional[str] = None
         self.disabled_bssids: set = set()
+
+        # Wi-Fi Sensing & Radar Pasivo State
+        self.sensing_engine = WifiSensingEngine()
+        self.sensing_active = True
 
         # Setup UI layout and styling
         self._apply_theme()
@@ -180,52 +185,63 @@ class SpectrumAnalyzerWindow(QMainWindow):
                 border-radius: 8px;
             }
             QTabBar::tab {
-                background-color: #161a27;
-                color: #8a96b8;
-                padding: 8px 16px;
+                background-color: #131724;
+                color: #a0a8c0;
+                padding: 8px 18px;
+                margin-right: 4px;
                 border-top-left-radius: 6px;
                 border-top-right-radius: 6px;
-                margin-right: 2px;
                 font-weight: bold;
             }
             QTabBar::tab:selected {
-                background-color: #20283c;
+                background-color: #1c2234;
                 color: #00e5ff;
                 border-bottom: 2px solid #00e5ff;
+            }
+            QTabWidget::pane {
+                border: 1px solid #232838;
+                background-color: #090b10;
+                border-radius: 6px;
             }
         """)
 
     def _init_ui(self):
-        """Initializes main UI layout, spectrum plot, control bar, and AP table."""
+        """Initializes main UI layout with top-level tabs for Spectrum Analyzer and Wi-Fi Sensing Radar."""
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
         main_layout = QVBoxLayout(central_widget)
-        main_layout.setContentsMargins(12, 12, 12, 12)
-        main_layout.setSpacing(10)
+        main_layout.setContentsMargins(8, 8, 8, 8)
 
-        # 1. Header Toolbar / Controls Bar
+        # Main Top-Level Tab Widget
+        self.main_tabs = QTabWidget()
+
+        # --- Tab 1: 📡 Analizador de Espectro RF ---
+        tab1_widget = QWidget()
+        tab1_layout = QVBoxLayout(tab1_widget)
+        tab1_layout.setContentsMargins(4, 4, 4, 4)
+
         control_bar = self._create_control_bar()
-        main_layout.addWidget(control_bar)
+        tab1_layout.addWidget(control_bar)
 
-        # 2. Main Content Splitter (Top: Spectrum Visualizer Plot, Bottom: AP Table & Stats)
         splitter = QSplitter(Qt.Orientation.Vertical)
-
-        # Top Section: Spectrum Plot Widget
         plot_container = self._create_spectrum_plot_container()
         splitter.addWidget(plot_container)
 
-        # Bottom Section: Tabbed view for AP List and Congestion Analysis
         bottom_tabs = QTabWidget()
         bottom_tabs.addTab(self._create_ap_table_tab(), "📡 Lista de Redes Wi-Fi (APs)")
         bottom_tabs.addTab(self._create_congestion_tab(), "📊 Análisis de Congestión & Canales Recomendados")
         splitter.addWidget(bottom_tabs)
-
-        # Set ratio: 60% spectrum plot, 40% table/stats
         splitter.setSizes([500, 300])
-        main_layout.addWidget(splitter)
 
-        # Status Bar
-        self.statusBar().showMessage("Inicializando escáner de espectro...")
+        tab1_layout.addWidget(splitter)
+        self.main_tabs.addTab(tab1_widget, "📡 Espectro RF (Site Survey)")
+
+        # --- Tab 2: 🦇 Wi-Fi Sensing & Radar Pasivo ---
+        tab2_widget = self._create_wifi_sensing_tab()
+        self.main_tabs.addTab(tab2_widget, "🦇 Wi-Fi Sensing & Radar Pasivo (Micro-Doppler)")
+
+        main_layout.addWidget(self.main_tabs)
+        self.statusBar().showMessage("Inicializando escáner de espectro y motor de radar Wi-Fi Sensing...")
 
     def _create_control_bar(self) -> QWidget:
         container = QFrame()
@@ -575,25 +591,51 @@ class SpectrumAnalyzerWindow(QMainWindow):
 
     def _on_animation_tick(self):
         """High-speed animation tick (40 Hz) for smooth signal gliding & continuous RF breathing jitter."""
-        if not self.ap_data_list:
-            return
+        if self.ap_data_list:
+            for ap in self.ap_data_list:
+                curr = ap.get("current_rssi", -70.0)
+                targ = ap.get("target_rssi", curr)
+                diff = targ - curr
 
-        for ap in self.ap_data_list:
-            curr = ap.get("current_rssi", -70.0)
-            targ = ap.get("target_rssi", curr)
-            diff = targ - curr
+                if abs(diff) > 0.05:
+                    ap["current_rssi"] = curr + diff * 0.15
+                else:
+                    ap["current_rssi"] = targ
 
-            if abs(diff) > 0.05:
-                ap["current_rssi"] = curr + diff * 0.15
+                # Add subtle natural RF thermal breathing jitter (+-0.25 dBm)
+                jitter = random.uniform(-0.25, 0.25)
+                ap["display_rssi"] = ap["current_rssi"] + jitter
+
+            # Re-render RF curves on Tab 1
+            self._render_spectrum_curves()
+
+            # Feed live physical RF measurements from Intel AX201 antenna into Wi-Fi Sensing Engine
+            if hasattr(self, "sensing_engine"):
+                self.sensing_engine.update_live_rf_data(self.ap_data_list)
+
+        # Update Wi-Fi Sensing & Radar Pasivo step independently (runs in both simulation and live mode)
+        if getattr(self, "sensing_active", False) and hasattr(self, "csi_curve_item"):
+            csi_amps, spec_2d, telem = self.sensing_engine.step(0.025)
+            self.csi_curve_item.setData(csi_amps)
+            self.doppler_img_item.setImage(spec_2d, autoLevels=False, levels=[-30.0, 30.0])
+
+            # Update plot titles and HUD labels with clear mode indicator
+            if telem.get("capture_mode") == "kernel_module_live":
+                if telem.get("hardware_active", False):
+                    title_str = "⚡ 2. ESPECTROGRAMA STFT: HARDWARE REAL EN VIVO (Antena Intel AX201)"
+                    self.telem_status_label.setStyleSheet("font-size: 15px; font-weight: bold; color: #00ffff;")
+                else:
+                    title_str = "🛑 2. HARDWARE DESACTIVADO: Antena Wi-Fi Sin Señal"
+                    self.telem_status_label.setStyleSheet("font-size: 15px; font-weight: bold; color: #ff0055;")
             else:
-                ap["current_rssi"] = targ
+                title_str = "🧪 2. ESPECTROGRAMA STFT: SIMULACIÓN MATEMÁTICA"
+                self.telem_status_label.setStyleSheet("font-size: 15px; font-weight: bold; color: #00ff88;")
 
-            # Add subtle natural RF thermal breathing jitter (+-0.25 dBm)
-            jitter = random.uniform(-0.25, 0.25)
-            ap["display_rssi"] = ap["current_rssi"] + jitter
-
-        # Always re-render curves for 100% continuous, pause-free animation
-        self._render_spectrum_curves()
+            self.doppler_plot_widget.setTitle(title_str)
+            self.telem_status_label.setText(telem["status_str"])
+            self.telem_doppler_label.setText(f"Doppler Pico: {telem['doppler_peak_hz']:.1f} Hz")
+            self.telem_vel_label.setText(f"Velocidad: {telem['estimated_velocity_ms']:.2f} m/s")
+            self.telem_resp_label.setText(f"Respiración: {telem['breathing_bpm']:.0f} BPM")
 
     def _on_scan_error(self, err_msg: str):
         self.statusBar().showMessage(f"Error durante el escaneo: {err_msg}")
@@ -900,9 +942,179 @@ class SpectrumAnalyzerWindow(QMainWindow):
                     matching_ap = f"{ap.get('ssid')} ({ap.get('rssi'):.0f}dBm)"
                     break
 
-            hud_text = f" Frec: {freq_mhz:.1f} MHz | Canal: {ch_num} ({band_str}) | Potencia: {power_dbm:.1f} dBm | AP: {matching_ap}"
-            self.hud_label.setText(hud_text)
-            self.hud_label.setPos(freq_mhz, power_dbm)
+    def _create_wifi_sensing_tab(self) -> QWidget:
+        """Creates Tab 2: Wi-Fi Sensing & Micro-Doppler Passive Radar Visualizer."""
+        container = QWidget()
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(10)
+
+        # Control Bar for Radar
+        ctrl_box = QFrame()
+        ctrl_box.setStyleSheet("QFrame { background-color: #13172a; border-radius: 8px; border: 1px solid #232a40; }")
+        ctrl_layout = QHBoxLayout(ctrl_box)
+        ctrl_layout.setContentsMargins(12, 8, 12, 8)
+        ctrl_layout.setSpacing(12)
+
+        title = QLabel("🦇 Wi-Fi Sensing & Radar Pasivo (CSI)")
+        title.setFont(QFont("Segoe UI", 12, QFont.Weight.Bold))
+        title.setStyleSheet("color: #00e5ff;")
+        ctrl_layout.addWidget(title)
+
+        ctrl_layout.addWidget(QLabel("Origen:"))
+        self.capture_source_combo = QComboBox()
+        self.capture_source_combo.addItems([
+            "Simulación Matemática (Perfiles)",
+            "⚡ Hardware Real (Módulo Kernel /proc/iwlwifi_csi)"
+        ])
+        self.capture_source_combo.currentIndexChanged.connect(self._on_capture_source_changed)
+        ctrl_layout.addWidget(self.capture_source_combo)
+
+        ctrl_layout.addWidget(QLabel("Actividad:"))
+        self.sensing_mode_combo = QComboBox()
+        self.sensing_mode_combo.addItems([
+            "🚶 Persona Caminando (Doppler ±15 Hz)",
+            "🧘 Reposo / Monitoreo Respiratorio (~0.3 Hz / 16 BPM)",
+            "🚨 Caída Súbita (Ráfaga de Aceleración Vertical)",
+            "👋 Gesto de Mano (Sensor Gestual ±25 Hz)"
+        ])
+        self.sensing_mode_combo.currentIndexChanged.connect(self._on_sensing_mode_changed)
+        ctrl_layout.addWidget(self.sensing_mode_combo)
+
+        ctrl_layout.addWidget(QLabel("Mapa de Color:"))
+        self.colormap_combo = QComboBox()
+        self.colormap_combo.addItems(["Neón Radar Oscuro", "Viridis", "Inferno", "Plasma"])
+        self.colormap_combo.currentIndexChanged.connect(self._on_colormap_changed)
+        ctrl_layout.addWidget(self.colormap_combo)
+
+        self.trigger_burst_btn = QPushButton("💥 Probar Reacción Física")
+        self.trigger_burst_btn.setStyleSheet("background-color: #ff007f; color: #ffffff; font-weight: bold;")
+        self.trigger_burst_btn.clicked.connect(lambda: self.sensing_engine.trigger_motion_burst(35.0))
+        ctrl_layout.addWidget(self.trigger_burst_btn)
+
+        self.sensing_play_btn = QPushButton("⏸ Pausar Radar")
+        self.sensing_play_btn.setCheckable(True)
+        self.sensing_play_btn.clicked.connect(self._on_sensing_play_toggled)
+        ctrl_layout.addWidget(self.sensing_play_btn)
+
+        layout.addWidget(ctrl_box)
+
+        # Main Splitter for Radar (Top: 2 Plots, Bottom: Telemetry Panel)
+        radar_splitter = QSplitter(Qt.Orientation.Vertical)
+
+        # Top Horizontal Splitter: Left = CSI 64 Subcarrier Amplitude, Right = 2D STFT Micro-Doppler Spectrogram
+        top_h_splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        # Plot 1: CSI Subcarrier Amplitude
+        self.csi_plot_widget = pg.PlotWidget(title="1. Respuesta de Canal CSI (|H(f)| 64 Subportadoras OFDM)")
+        self.csi_plot_widget.setLabel("left", "Amplitud |H(f)|")
+        self.csi_plot_widget.setLabel("bottom", "Subportadora OFDM (k)")
+        self.csi_plot_widget.setYRange(0, 1000, padding=0)
+        self.csi_plot_widget.showGrid(x=True, y=True, alpha=0.3)
+        self.csi_curve_item = self.csi_plot_widget.plot(
+            pen=pg.mkPen(color="#00ff88", width=2.0),
+            fillLevel=0,
+            fillBrush=QBrush(QColor(0, 255, 136, 40))
+        )
+        top_h_splitter.addWidget(self.csi_plot_widget)
+
+        # Plot 2: Micro-Doppler STFT Spectrogram (2D Waterfall Heatmap)
+        self.doppler_plot_widget = pg.PlotWidget(title="2. Espectrograma Micro-Doppler STFT (Mueve el mouse sobre el gráfico)")
+        self.doppler_plot_widget.setLabel("left", "Frecuencia Doppler (Hz)", units="")
+        self.doppler_plot_widget.setLabel("bottom", "Muestras de Tiempo (STFT Window)", units="")
+        self.doppler_img_item = pg.ImageItem()
+        self.doppler_plot_widget.addItem(self.doppler_img_item)
+        self.doppler_plot_widget.scene().sigMouseMoved.connect(self._on_radar_mouse_moved)
+        top_h_splitter.addWidget(self.doppler_plot_widget)
+
+        top_h_splitter.setSizes([450, 550])
+        radar_splitter.addWidget(top_h_splitter)
+
+        # Bottom Panel: Telemetry & Human Activity Status Box
+        telem_group = QGroupBox("📊 Telemetría de Sensado Wi-Fi & Estado de Actividad Humana")
+        telem_layout = QHBoxLayout(telem_group)
+
+        self.telem_status_label = QLabel("🚶 Persona Caminando en la Habitación")
+        self.telem_status_label.setStyleSheet("font-size: 15px; font-weight: bold; color: #00ff88;")
+        telem_layout.addWidget(self.telem_status_label)
+
+        telem_layout.addStretch()
+
+        self.telem_doppler_label = QLabel("Doppler Pico: 0.0 Hz")
+        self.telem_doppler_label.setStyleSheet("font-size: 13px; color: #00e5ff; font-weight: bold;")
+        telem_layout.addWidget(self.telem_doppler_label)
+
+        telem_layout.addSpacing(20)
+
+        self.telem_vel_label = QLabel("Velocidad: 0.0 m/s")
+        self.telem_vel_label.setStyleSheet("font-size: 13px; color: #ffe600; font-weight: bold;")
+        telem_layout.addWidget(self.telem_vel_label)
+
+        telem_layout.addSpacing(20)
+
+        self.telem_resp_label = QLabel("Respiración: 16 BPM")
+        self.telem_resp_label.setStyleSheet("font-size: 13px; color: #ff007f; font-weight: bold;")
+        telem_layout.addWidget(self.telem_resp_label)
+
+        radar_splitter.addWidget(telem_group)
+        radar_splitter.setSizes([550, 120])
+
+        layout.addWidget(radar_splitter)
+        self._apply_sensing_colormap()
+        return container
+
+    def _apply_sensing_colormap(self):
+        cmap_name = self.colormap_combo.currentText()
+        if "Viridis" in cmap_name:
+            cmap = pg.colormap.get('viridis')
+        elif "Inferno" in cmap_name:
+            cmap = pg.colormap.get('inferno')
+        elif "Plasma" in cmap_name:
+            cmap = pg.colormap.get('plasma')
+        else:
+            colors = [
+                (9, 11, 16),
+                (0, 40, 100),
+                (0, 229, 255),
+                (0, 255, 136),
+                (255, 230, 0),
+                (255, 0, 127)
+            ]
+            cmap = pg.ColorMap(pos=np.linspace(0.0, 1.0, len(colors)), color=colors)
+
+        self.doppler_img_item.setLookupTable(cmap.getLookupTable(start=0.0, stop=1.0, alpha=False))
+
+    def _on_capture_source_changed(self, index: int):
+        if index == 1:
+            mode = "kernel_module_live"
+            self.sensing_mode_combo.setEnabled(False)
+            self.statusBar().showMessage("⚡ Hardware Real Activo: Capturando señales electromagnéticas del entorno en vivo (/proc/iwlwifi_csi)...")
+        else:
+            mode = "simulated"
+            self.sensing_mode_combo.setEnabled(True)
+            self.statusBar().showMessage("Modo de Sensado: Simulación de Actividades Humana")
+        self.sensing_engine.set_capture_mode(mode)
+
+    def _on_sensing_mode_changed(self, index: int):
+        modes = ["walking", "still", "fall", "gesture"]
+        if index < len(modes):
+            self.sensing_engine.set_activity_mode(modes[index])
+
+    def _on_colormap_changed(self, index: int):
+        self._apply_sensing_colormap()
+
+    def _on_sensing_play_toggled(self, checked: bool):
+        self.sensing_active = not checked
+        if checked:
+            self.sensing_play_btn.setText("▶ Reanudar Radar")
+            self.sensing_play_btn.setStyleSheet("background-color: #ff007f; color: #ffffff;")
+        else:
+            self.sensing_play_btn.setText("⏸ Pausar Radar")
+            self.sensing_play_btn.setStyleSheet("")
+
+    def _on_radar_mouse_moved(self, pos):
+        if hasattr(self, 'doppler_plot_widget') and self.doppler_plot_widget.sceneBoundingRect().contains(pos):
+            self.sensing_engine.trigger_motion_burst(16.0)
 
     def closeEvent(self, event):
         """Clean shutdown of background scan worker thread and process termination."""
