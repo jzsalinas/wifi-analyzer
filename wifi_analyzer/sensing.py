@@ -310,17 +310,19 @@ class WifiSensingEngine:
 
         self.csi_history[-1, :] = csi_frame
 
-        # 3. Compute STFT (Short-Time Fourier Transform) across temporal axis for Doppler spectrum
-        # Apply MTI (Moving Target Indicator) High-pass filter to cancel 95% static wall clutter
-        subcarrier_signal = self.csi_history[:, self.num_subcarriers // 2]
-        if not hasattr(self, "ema_subcarrier") or not isinstance(self.ema_subcarrier, np.ndarray) or self.ema_subcarrier.shape != subcarrier_signal.shape:
-            self.ema_subcarrier = np.full_like(subcarrier_signal, np.mean(subcarrier_signal))
-        self.ema_subcarrier = 0.88 * self.ema_subcarrier + 0.12 * subcarrier_signal
+        # 3. Compute IEEE-grade Wi-Fi Sensing Pipeline (Complex Static Removal -> Complex PCA via SVD -> Directional STFT)
+        # Stage 1: Static Clutter Removal on Complex CSI (preserves IQ phase direction)
+        csi_complex_dynamic = self.csi_history - np.mean(self.csi_history, axis=0, keepdims=True)
 
-        dynamic_motion_signal = subcarrier_signal - self.ema_subcarrier
+        # Stage 2: Complex PCA via SVD to extract Complex PC1
+        try:
+            U, S, Vh = np.linalg.svd(csi_complex_dynamic, full_matrices=False)
+            pc1_complex_signal = U[:, 0] * S[0]
+        except Exception:
+            pc1_complex_signal = csi_complex_dynamic[:, self.num_subcarriers // 2]
 
-        # Apply Hanning window across history length
-        windowed_signal = dynamic_motion_signal * np.hanning(self.history_len)
+        # Stage 3: Complex STFT Micro-Doppler (Directional: +Doppler approaching top, -Doppler receding bottom)
+        windowed_signal = pc1_complex_signal * np.hanning(self.history_len)
         fft_complex = np.fft.fftshift(np.fft.fft(windowed_signal, n=self.doppler_bins))
         doppler_power_spectrum = np.abs(fft_complex) ** 2
 
@@ -363,4 +365,4 @@ class WifiSensingEngine:
         }
 
         csi_amplitudes = np.abs(csi_frame)
-        return csi_amplitudes, self.spectrogram_history.T, telemetry
+        return csi_amplitudes, self.spectrogram_history, telemetry
