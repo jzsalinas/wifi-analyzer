@@ -2,7 +2,7 @@
 Wi-Fi Scanner Module & Background Worker
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 Provides cross-platform Wi-Fi network scanning (Linux nmcli, Windows netsh, macOS airport, pywifi)
-and a realistic synthetic AP simulator for testing without Wi-Fi hardware.
+Provides hardware scanners.
 """
 
 import platform
@@ -56,7 +56,7 @@ class BaseScanner:
     """Base scanner interface."""
 
     def scan(self) -> List[Dict]:
-        raise NotImplementedError
+        return []
 
 
 class LinuxIntelSpectralScanner(BaseScanner):
@@ -99,14 +99,11 @@ class LinuxIntelSpectralScanner(BaseScanner):
             freq_axis = np.linspace(2380.0, 5880.0, 800)
 
         if not available:
-            # Generate realistic PHY noise floor with thermal jitter (-98 dBm to -92 dBm)
-            noise = np.random.normal(loc=-96.0, scale=1.5, size=freq_axis.shape)
-            return freq_axis, noise
+            return freq_axis, None
 
         pci_dirs = glob.glob(f"{self.debugfs_dir}/*")
         if not pci_dirs:
-            noise = np.random.normal(loc=-96.0, scale=1.5, size=freq_axis.shape)
-            return freq_axis, noise
+            return freq_axis, None
 
         target_dir = pci_dirs[0]
         spectral_scan_path = os.path.join(target_dir, "iwlmvm", "spectral_scan")
@@ -132,8 +129,7 @@ class LinuxIntelSpectralScanner(BaseScanner):
             return freq_axis, np.clip(powers, -100.0, 0.0)
         except Exception as e:
             print(f"[LinuxIntelSpectralScanner] Error reading FFT: {e}")
-            noise = np.random.normal(loc=-96.0, scale=1.5, size=freq_axis.shape)
-            return freq_axis, noise
+            return freq_axis, None
 
     def scan(self) -> List[Dict]:
         """Fallback to empty list for AP list; FFT data is fetched via scan_fft."""
@@ -462,80 +458,11 @@ class MacOSAirportScanner(BaseScanner):
             return []
 
 
-class SimulatedScanner(BaseScanner):
-    """
-    Synthetic Wi-Fi Access Point Generator & Simulator.
-    Simulates real-world Wi-Fi environment with dynamic signal fluctuations,
-    multi-band APs (2.4 GHz & 5 GHz), and various channel bandwidths.
-    """
-
-    def __init__(self):
-        super().__init__()
-        self.simulated_aps = self._generate_initial_aps()
-
-    def _generate_initial_aps(self) -> List[Dict]:
-        base_networks = [
-            # 2.4 GHz Networks
-            {"ssid": "MiFibra_Casa_2.4G", "channel": 1, "rssi": -45.0, "bw": 20.0, "sec": "WPA2/WPA3"},
-            {"ssid": "Vecino_WiFi_5G", "channel": 1, "rssi": -78.0, "bw": 20.0, "sec": "WPA2"},
-            {"ssid": "Red_Universidad_Student", "channel": 6, "rssi": -55.0, "bw": 20.0, "sec": "WPA2-Enterprise"},
-            {"ssid": "TP-Link_Guest_2.4", "channel": 6, "rssi": -68.0, "bw": 40.0, "sec": "WPA2"},
-            {"ssid": "Lab_Radiofrecuencia_RF", "channel": 6, "rssi": -62.0, "bw": 20.0, "sec": "WPA2"},
-            {"ssid": "FibraOptica_11_Super", "channel": 11, "rssi": -52.0, "bw": 20.0, "sec": "WPA3"},
-            {"ssid": "Red_IoT_Sensores", "channel": 11, "rssi": -82.0, "bw": 20.0, "sec": "WPA2"},
-            {"ssid": "Direct-Print-HP300", "channel": 3, "rssi": -75.0, "bw": 20.0, "sec": "WPA2"},
-
-            # 5 GHz Networks
-            {"ssid": "MiFibra_Casa_5G_Fast", "channel": 36, "rssi": -42.0, "bw": 80.0, "sec": "WPA3"},
-            {"ssid": "RF_Spectra_HighSpeed", "channel": 44, "rssi": -60.0, "bw": 40.0, "sec": "WPA2"},
-            {"ssid": "Campus_WiFi_5G_North", "channel": 52, "rssi": -72.0, "bw": 80.0, "sec": "WPA2-Enterprise"},
-            {"ssid": "Gaming_Router_AX", "channel": 149, "rssi": -48.0, "bw": 80.0, "sec": "WPA3"},
-            {"ssid": "5G_Office_Guest", "channel": 157, "rssi": -66.0, "bw": 40.0, "sec": "WPA2"},
-        ]
-
-        aps = []
-        for i, net in enumerate(base_networks):
-            ch = net["channel"]
-            band = "5GHz" if ch > 14 else "2.4GHz"
-            freq_mhz = channel_to_freq(ch, band)
-            mac = f"02:42:{i:02X}:{random.randint(10, 99):02X}:{random.randint(10, 99):02X}:{random.randint(10, 99):02X}"
-
-            aps.append({
-                "ssid": net["ssid"],
-                "bssid": mac,
-                "base_rssi": net["rssi"],
-                "rssi": net["rssi"],
-                "signal_percent": convert_dbm_to_percent(net["rssi"]),
-                "channel": ch,
-                "freq_mhz": freq_mhz,
-                "bandwidth_mhz": net["bw"],
-                "security": net["sec"],
-                "band": band,
-                "color": assign_color(i),
-            })
-        return aps
-
-    def scan(self) -> List[Dict]:
-        # Add realistic RF fading / fluctuation (+- 2.5 dBm)
-        result = []
-        for ap in self.simulated_aps:
-            ap_copy = dict(ap)
-            fluctuation = random.uniform(-2.5, 2.5)
-            new_rssi = max(-95.0, min(-30.0, ap["base_rssi"] + fluctuation))
-            ap_copy["rssi"] = round(new_rssi, 1)
-            ap_copy["signal_percent"] = convert_dbm_to_percent(new_rssi)
-            result.append(ap_copy)
-        return result
-
-
-def get_available_scanner(force_simulated: bool = False) -> BaseScanner:
+def get_available_scanner() -> BaseScanner:
     """
     Factory function that detects OS and returns appropriate hardware scanner,
-    or falls back to SimulatedScanner if hardware scan fails or force_simulated=True.
+    or falls back to an empty BaseScanner if hardware scan fails.
     """
-    if force_simulated:
-        return SimulatedScanner()
-
     sys_name = platform.system().lower()
     if "linux" in sys_name:
         import os
@@ -570,8 +497,8 @@ def get_available_scanner(force_simulated: bool = False) -> BaseScanner:
             print("[ScannerFactory] Using MacOSAirportScanner (Hardware Wi-Fi detected)")
             return scanner
 
-    print("[ScannerFactory] Hardware scanner unavailable or empty. Falling back to SimulatedScanner (Demo Mode).")
-    return SimulatedScanner()
+    print("[ScannerFactory] Hardware scanner unavailable or empty. Falling back to empty BaseScanner.")
+    return BaseScanner()
 
 
 class ScanWorker(QThread):
@@ -584,15 +511,14 @@ class ScanWorker(QThread):
     fft_completed = pyqtSignal(object, object)
     scan_error = pyqtSignal(str)
 
-    def __init__(self, interval_sec: float = 3.0, simulated: bool = False):
+    def __init__(self, interval_sec: float = 3.0):
         super().__init__()
         self.interval_sec = interval_sec
-        self.simulated = simulated
         self.intel_fft_enabled = False
         self.current_band = "2.4GHz"
         self.running = True
         self._trigger_flag = False
-        self.scanner = get_available_scanner(force_simulated=simulated)
+        self.scanner = get_available_scanner()
         self.intel_scanner = LinuxIntelSpectralScanner()
 
     def set_intel_fft_enabled(self, enabled: bool, band: str = "2.4GHz"):
@@ -602,10 +528,6 @@ class ScanWorker(QThread):
     def trigger_scan_now(self):
         """Signals the background worker thread to execute a scan immediately."""
         self._trigger_flag = True
-
-    def set_simulated(self, simulated: bool):
-        self.simulated = simulated
-        self.scanner = get_available_scanner(force_simulated=simulated)
 
     def set_interval(self, interval_sec: float):
         self.interval_sec = max(0.05, interval_sec)

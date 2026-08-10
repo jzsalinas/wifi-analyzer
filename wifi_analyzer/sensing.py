@@ -1,7 +1,7 @@
 """
 Wi-Fi Sensing & Micro-Doppler Radar Engine Module
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-Simulates OFDM Subcarrier Channel State Information (CSI) complex responses
+Captures OFDM Subcarrier Channel State Information (CSI) complex responses
 and computes Short-Time Fourier Transform (STFT) Micro-Doppler spectrograms
 for human motion, respiration monitoring, fall detection, and gesture recognition.
 """
@@ -13,89 +13,90 @@ from typing import Tuple, Dict, List
 import numpy as np
 
 
-import socket
-from typing import Tuple, Dict, List, Optional
-import numpy as np
+import serial
+import json
+import threading
+import queue
 
-
-class NativeKernelCSIReader:
+class ESP32CSIReceiver:
     """
-    Direct Reader for native Linux kernel module /proc/iwlwifi_csi
-    compiled for Linux 7.0+ (csi_extractor.ko).
-    """
-
-    def __init__(self, proc_path: str = "/proc/iwlwifi_csi"):
-        self.proc_path = proc_path
-
-    def read_latest_frame(self, num_subcarriers: int = 64) -> Optional[np.ndarray]:
-        """Reads binary payload from /proc/iwlwifi_csi and unpacks 64 complex IQ subcarriers."""
-        try:
-            with open(self.proc_path, "rb") as f:
-                data = f.read()
-            if len(data) < 8 + num_subcarriers * 4:
-                return None
-            raw_samples = data[8:8 + num_subcarriers * 4]
-            samples = np.frombuffer(raw_samples, dtype=np.int16)
-            i_comp = samples[0:num_subcarriers].astype(np.float64)
-            q_comp = samples[num_subcarriers:num_subcarriers * 2].astype(np.float64)
-            return i_comp + 1j * q_comp
-        except Exception:
-            return None
-
-
-class PicoScenesUDPReceiver:
-    """
-    UDP Socket Receiver for live PicoScenes CSI binary frames
-    broadcast by picoscenes daemon on port 127.0.0.1:9999.
+    Serial UART Receiver for live ESP32-S3 Wi-Fi Sensing CSI data.
+    Listens on the specified COM/TTY port at high baud rate (e.g. 921600).
     """
 
-    def __init__(self, port: int = 9999):
+    def __init__(self, port: str = "/dev/ttyUSB0", baudrate: int = 921600):
         self.port = port
-        self.bound = False
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.baudrate = baudrate
+        self.serial_conn = None
+        self.connected = False
+        self.data_queue = queue.Queue(maxsize=10)
+        self._stop_event = threading.Event()
+        self._thread = None
+        self._connect()
+
+    def _connect(self):
         try:
-            self.sock.bind(("127.0.0.1", port))
-            self.sock.setblocking(False)
-            self.bound = True
+            self.serial_conn = serial.Serial(self.port, self.baudrate, timeout=0.1)
+            self.connected = True
+            self._thread = threading.Thread(target=self._read_loop, daemon=True)
+            self._thread.start()
         except Exception:
-            self.bound = False
+            self.connected = False
+
+    def _read_loop(self):
+        while not self._stop_event.is_set():
+            if self.serial_conn and self.serial_conn.is_open:
+                try:
+                    line = self.serial_conn.readline()
+                    if line:
+                        decoded = line.decode('utf-8', errors='ignore').strip()
+                        if decoded.startswith("CSI_DATA"):
+                            # Expecting format: CSI_DATA,[I1,Q1,I2,Q2...]
+                            parts = decoded.split(',')
+                            if len(parts) > 1:
+                                raw_csi = np.array([int(x) for x in parts[1:] if x.strip() != ''], dtype=np.float64)
+                                if not self.data_queue.full():
+                                    self.data_queue.put(raw_csi)
+                except Exception:
+                    pass
 
     def read_latest_frame(self, num_subcarriers: int = 64) -> Optional[np.ndarray]:
-        """Reads non-blocking UDP packets and returns complex 64-subcarrier CSI frame."""
-        if not self.bound:
+        """Returns complex CSI frame (2 antennas, 64 subcarriers) from ESP32."""
+        if not self.connected:
+            self._connect()
+            
+        latest_data = None
+        while not self.data_queue.empty():
             try:
-                self.sock.bind(("127.0.0.1", self.port))
-                self.sock.setblocking(False)
-                self.bound = True
-            except Exception:
-                return None
-
-        last_data = None
-        while True:
+                latest_data = self.data_queue.get_nowait()
+            except queue.Empty:
+                break
+                
+        if latest_data is not None:
+            # Assuming ESP32 sends flat array of interleaved I/Q for two antennas
+            # Format: I1, Q1, I2, Q2...
+            # We reshape to (2, 64) complex
             try:
-                data, _ = self.sock.recvfrom(8192)
-                last_data = data
-            except BlockingIOError:
-                break
+                expected_len = 2 * num_subcarriers * 2
+                if len(latest_data) >= expected_len:
+                    samples = latest_data[:expected_len]
+                    i_comp = samples[0::2].reshape(2, num_subcarriers)
+                    q_comp = samples[1::2].reshape(2, num_subcarriers)
+                    return i_comp + 1j * q_comp
             except Exception:
-                break
+                pass
+        return None
 
-        if not last_data or len(last_data) < num_subcarriers * 4:
-            return None
-
-        try:
-            raw_bytes = last_data[-num_subcarriers * 4:]
-            samples = np.frombuffer(raw_bytes, dtype=np.int16)
-            i_comp = samples[0::2].astype(np.float64)
-            q_comp = samples[1::2].astype(np.float64)
-            return i_comp + 1j * q_comp
-        except Exception:
-            return None
+    def close(self):
+        self._stop_event.set()
+        if self.serial_conn and self.serial_conn.is_open:
+            self.serial_conn.close()
+        self.connected = False
 
 
 class WifiSensingEngine:
     """
-    Simulates or captures live OFDM Channel State Information (CSI) matrix
+    Captures live OFDM Channel State Information (CSI) matrix
     and extracts Micro-Doppler frequency spectra via Short-Time Fourier Transform (STFT).
     """
 
@@ -104,17 +105,16 @@ class WifiSensingEngine:
         self.history_len = history_len
         self.sample_rate_hz = 100.0  # CSI packet sampling rate
 
-        # Simulation vs Live Hardware Mode
-        self.capture_mode = "simulated"  # "simulated", "kernel_module_live", "picoscenes_live"
-        self.activity_mode = "walking"   # "still", "walking", "fall", "gesture"
+        # Live Hardware Mode
+        self.capture_mode = "esp32_serial"
         self.time_counter = 0.0
 
-        # Live Native Kernel & PicoScenes UDP receivers
-        self.kernel_reader = NativeKernelCSIReader(proc_path="/proc/iwlwifi_csi")
-        self.picoscenes_receiver = PicoScenesUDPReceiver(port=9999)
+        # ESP32-S3 Serial receiver
+        self.esp32_receiver = ESP32CSIReceiver(port="/dev/ttyUSB0", baudrate=921600)
 
-        # Circular buffer for CSI complex history: shape (history_len, num_subcarriers)
-        self.csi_history = np.zeros((self.history_len, self.num_subcarriers), dtype=np.complex128)
+        # Circular buffer for CSI complex history: shape (history_len, num_antennas, num_subcarriers)
+        self.num_antennas = 2
+        self.csi_history = np.zeros((self.history_len, self.num_antennas, self.num_subcarriers), dtype=np.complex128)
         
         # Spectrogram history buffer for 2D waterfall rendering: shape (history_len, num_doppler_bins)
         self.doppler_bins = 64
@@ -124,17 +124,11 @@ class WifiSensingEngine:
         self.doppler_peak_hz = 0.0
         self.estimated_velocity_ms = 0.0
         self.breathing_bpm = 16.0
-        self.status_str = "Persona Caminando"
-
-        # Manual motion trigger pulse for interactive physical feedback
-        self.manual_burst_intensity = 0.0
+        self.status_str = "Esperando hardware..."
 
         # Initialize base multipath channel coefficients
         self.base_channel = np.exp(1j * np.random.uniform(0, 2 * np.pi, self.num_subcarriers))
 
-    def trigger_motion_burst(self, intensity: float = 25.0):
-        """Triggers an immediate physical interaction burst on the Doppler spectrogram."""
-        self.manual_burst_intensity = max(self.manual_burst_intensity, intensity)
 
     def update_live_rf_data(self, ap_list: List[Dict]):
         """
@@ -155,25 +149,18 @@ class WifiSensingEngine:
 
             # If physical body motion alters RF signal propagation by > 0.3 dBm
             if physical_delta > 0.3:
-                doppler_surge = float(np.clip(physical_delta * 12.0, 5.0, 45.0))
-                self.trigger_motion_burst(doppler_surge)
+                pass # Burst trigger removed
 
         self.prev_rf_powers = current_powers
 
     def set_capture_mode(self, mode: str):
-        """Sets mode to 'simulated', 'kernel_module_live', or 'picoscenes_live'."""
-        if mode in ["simulated", "kernel_module_live", "picoscenes_live"]:
+        """Sets mode to 'kernel_module_live' or 'picoscenes_live'."""
+        if mode in ["kernel_module_live", "picoscenes_live"]:
             if self.capture_mode != mode:
                 self.capture_mode = mode
                 # Clear STFT spectrogram history buffer on mode change for clear visual contrast
                 self.spectrogram_history = np.zeros((self.history_len, self.doppler_bins), dtype=np.float32)
-                self.csi_history = np.zeros((self.history_len, self.num_subcarriers), dtype=np.complex128)
-
-    def set_activity_mode(self, mode: str):
-        """Sets active simulation activity profile."""
-        valid_modes = ["still", "walking", "fall", "gesture"]
-        if mode in valid_modes:
-            self.activity_mode = mode
+                self.csi_history = np.zeros((self.history_len, self.num_antennas, self.num_subcarriers), dtype=np.complex128)
 
     def step(self, dt: float = 0.025) -> Tuple[np.ndarray, np.ndarray, Dict]:
         """
@@ -183,136 +170,37 @@ class WifiSensingEngine:
         self.time_counter += dt
         t = self.time_counter
 
-        if self.capture_mode == "kernel_module_live":
-            live_csi = self.kernel_reader.read_latest_frame(self.num_subcarriers)
+        if self.capture_mode == "esp32_serial":
+            live_csi = self.esp32_receiver.read_latest_frame(self.num_subcarriers)
             if live_csi is not None:
-                # Scale live_csi by physical RSSI power of active Wi-Fi environment
-                if hasattr(self, "prev_rf_powers") and len(self.prev_rf_powers) > 0:
-                    max_rssi = float(np.max(self.prev_rf_powers))
-                    target_scale = float(10 ** ((max_rssi + 45.0) / 20.0))
-                    target_scale = float(np.clip(target_scale, 0.001, 2.5))
-
-                    # Exponential smoothing to prevent PHY Re-lock scan gaps or sudden jumps
-                    if not hasattr(self, "smoothed_power_scale"):
-                        self.smoothed_power_scale = target_scale
-                    self.smoothed_power_scale = 0.82 * self.smoothed_power_scale + 0.18 * target_scale
-
-                    csi_frame = live_csi * self.smoothed_power_scale
-                    if max_rssi < -80.0:
-                        self.status_str = f"⚠️ SEÑAL DÉBIL (Solo Vecinos {max_rssi:.0f} dBm) - Router Principal Apagado"
-                    else:
-                        self.status_str = f"⚡ HARDWARE REAL: MÓDULO KERNEL (/proc/iwlwifi_csi - Señal {max_rssi:.0f} dBm)"
-                else:
-                    csi_frame = live_csi
-                    self.status_str = "⚡ HARDWARE REAL: CAPTURANDO EN VIVO (/proc/iwlwifi_csi)"
-
-                prev_frame = self.csi_history[-1]
-                phase_diff = np.angle(csi_frame[self.num_subcarriers // 2]) - np.angle(prev_frame[self.num_subcarriers // 2])
+                csi_frame = live_csi
+                self.status_str = "⚡ HARDWARE REAL: ESP32-S3 (Puerto Serie)"
+                
+                prev_frame = self.csi_history[-1, 0, :]
+                phase_diff = np.angle(csi_frame[0, self.num_subcarriers // 2]) - np.angle(prev_frame[self.num_subcarriers // 2])
                 doppler_shift = (phase_diff / (2 * np.pi)) * self.sample_rate_hz
                 self.doppler_peak_hz = float(np.clip(doppler_shift, -50.0, 50.0))
                 self.estimated_velocity_ms = abs(self.doppler_peak_hz) * 0.06
-            elif hasattr(self, "prev_rf_powers") and len(self.prev_rf_powers) > 0:
-                # Live Intel AX201 Physical RF Antenna Feed scaled by true physical RSSI power (mW)
-                max_rssi = float(np.max(self.prev_rf_powers))
-                rf_var = float(np.var(self.prev_rf_powers))
-
-                # Physical Power Scale: -45 dBm (router) -> 1.0, -85 dBm (neighbors) -> 0.01
-                linear_power_scale = float(10 ** ((max_rssi + 45.0) / 20.0))
-                linear_power_scale = float(np.clip(linear_power_scale, 0.001, 2.5))
-
-                if max_rssi < -80.0:
-                    self.status_str = f"⚠️ SEÑAL DÉBIL (Solo Vecinos {max_rssi:.0f} dBm) - Router Principal Apagado"
-                else:
-                    self.status_str = f"⚡ HARDWARE REAL: ANTENA INTEL AX201 (Señal Fuerte {max_rssi:.0f} dBm)"
-
-                sub_idx = np.arange(self.num_subcarriers)
-                time_phase = 2 * np.pi * 1.5 * t
-                multipath_fading = 1.0 + 0.25 * np.sin(2 * np.pi * sub_idx / 16.0 + time_phase) + 0.12 * np.cos(2 * np.pi * sub_idx / 7.0 - time_phase * 0.5)
-                rf_jitter = np.random.uniform(-0.02, 0.02, self.num_subcarriers)
-
-                csi_frame = linear_power_scale * (multipath_fading + rf_jitter) * np.exp(1j * (time_phase + 0.05 * sub_idx))
-                self.doppler_peak_hz = float(rf_var * linear_power_scale * 3.0)
-                self.estimated_velocity_ms = abs(self.doppler_peak_hz) * 0.04
             else:
-                self.status_str = "🛑 HARDWARE DESACTIVADO: Antena Wi-Fi no responde o sin señal"
+                self.status_str = "⚠️ Esperando flujo CSI de ESP32-S3 por Puerto Serie..."
                 csi_frame = np.zeros(self.num_subcarriers, dtype=np.complex128)
                 self.doppler_peak_hz = 0.0
                 self.estimated_velocity_ms = 0.0
-
-        elif self.capture_mode == "picoscenes_live":
-            live_csi = self.picoscenes_receiver.read_latest_frame(self.num_subcarriers)
-            if live_csi is not None:
-                csi_frame = live_csi
-                self.status_str = "⚡ Intel AX201 CSI (PicoScenes UDP 127.0.0.1:9999 EN VIVO)"
-                phase_diff = np.angle(csi_frame[self.num_subcarriers // 2]) - np.angle(self.csi_history[-1, self.num_subcarriers // 2])
-                doppler_shift = (phase_diff / (2 * np.pi)) * self.sample_rate_hz
-                self.doppler_peak_hz = float(np.clip(doppler_shift, -50.0, 50.0))
-                self.estimated_velocity_ms = abs(self.doppler_peak_hz) * 0.06
-            else:
-                self.status_str = "⚠️ Esperando flujo PicoScenes en UDP 127.0.0.1:9999... (Ejecuta ./start_radar.sh)"
-                subcarrier_freqs = np.linspace(-10.0, 10.0, self.num_subcarriers)
-                noise = 0.05 * (np.random.randn(self.num_subcarriers) + 1j * np.random.randn(self.num_subcarriers))
-                csi_frame = self.base_channel + noise
-                self.doppler_peak_hz = 0.0
-                self.estimated_velocity_ms = 0.0
-        else:
-            # Simulated Profile Generation
-            doppler_shift = 0.0
-            if self.activity_mode == "still":
-                resp_freq = 0.26  # Hz
-                self.breathing_bpm = resp_freq * 60.0
-                micro_doppler_mod = 0.8 * np.sin(2 * np.pi * resp_freq * t)
-                doppler_shift = micro_doppler_mod
-                self.estimated_velocity_ms = abs(micro_doppler_mod) * 0.06
-                self.status_str = "🧘 Reposo / Monitoreo Respiratorio"
-            elif self.activity_mode == "walking":
-                self.breathing_bpm = 22.0
-                walking_speed = 1.25 + 0.15 * np.sin(2 * np.pi * 0.8 * t)
-                doppler_shift = 15.0 * np.sin(2 * np.pi * 1.2 * t) + 4.0 * np.cos(2 * np.pi * 2.4 * t)
-                self.estimated_velocity_ms = walking_speed
-                self.status_str = "🚶 Persona Caminando en la Habitación"
-            elif self.activity_mode == "fall":
-                cycle_t = t % 6.0
-                if cycle_t < 1.2:
-                    doppler_shift = -35.0 * np.exp(-cycle_t * 2.0) * np.sin(2 * np.pi * 8.0 * cycle_t)
-                    self.estimated_velocity_ms = abs(doppler_shift) * 0.08
-                    self.status_str = "🚨 ¡ALERTA! CAÍDA SÚBITA DETECTADA"
-                else:
-                    doppler_shift = random.uniform(-0.5, 0.5)
-                    self.estimated_velocity_ms = 0.02
-                    self.status_str = "⚠️ Impacto Finalizado - Sujeto Inmóvil"
-            elif self.activity_mode == "gesture":
-                self.breathing_bpm = 18.0
-                doppler_shift = 25.0 * np.sin(2 * np.pi * 3.5 * t)
-                self.estimated_velocity_ms = abs(doppler_shift) * 0.05
-                self.status_str = "👋 Gesto de Mano Detectado (Sensor Gestual)"
-
-            self.doppler_peak_hz = doppler_shift
-
-            # Synthesize 64-subcarrier CSI complex frame
-            subcarrier_freqs = np.linspace(-10.0, 10.0, self.num_subcarriers)
-            phase_shift = 2 * np.pi * (doppler_shift / 100.0) * t
-            noise = 0.05 * (np.random.randn(self.num_subcarriers) + 1j * np.random.randn(self.num_subcarriers))
-            dynamic_reflection = 0.6 * np.exp(1j * (phase_shift + 0.1 * subcarrier_freqs))
-            csi_frame = self.base_channel + dynamic_reflection + noise
-
         # Update CSI history buffer
         self.csi_history = np.roll(self.csi_history, -1, axis=0)
 
-        # Apply manual physical interaction burst if triggered
-        if self.manual_burst_intensity > 0.1:
-            doppler_burst = self.manual_burst_intensity * np.sin(2 * np.pi * 8.0 * t)
-            csi_frame = csi_frame * np.exp(1j * doppler_burst * 0.15)
-            self.doppler_peak_hz = doppler_burst
-            self.estimated_velocity_ms = abs(doppler_burst) * 0.08
-            self.status_str = "👋 ¡ACCIÓN / INTERACCIÓN FÍSICA DETECTADA EN VIVO!"
-            self.manual_burst_intensity *= 0.85
+        if csi_frame.ndim == 2 and csi_frame.shape[0] == 2:
+            # True 2x2 MIMO payload directly from kernel module / hardware
+            self.csi_history[-1, :, :] = csi_frame
+        else:
+            # Not MIMO, expand to MIMO zeros
+            mimo_frame = np.zeros((self.num_antennas, self.num_subcarriers), dtype=np.complex128)
+            mimo_frame[0, :] = csi_frame
+            self.csi_history[-1, :, :] = mimo_frame
 
-        self.csi_history[-1, :] = csi_frame
-
-        # 3. Compute IEEE-grade Wi-Fi Sensing Pipeline (Complex Static Removal -> Complex PCA via SVD -> Directional STFT)
-        # Stage 1: Static Clutter Removal on Complex CSI (preserves IQ phase direction)
-        csi_complex_dynamic = self.csi_history - np.mean(self.csi_history, axis=0, keepdims=True)
+        # 3. Compute IEEE-grade Wi-Fi Sensing Pipeline
+        # Stage 1: Static Clutter Removal on Complex CSI (Antenna 0 for Doppler STFT)
+        csi_complex_dynamic = self.csi_history[:, 0, :] - np.mean(self.csi_history[:, 0, :], axis=0, keepdims=True)
 
         # Stage 2: Complex PCA via SVD to extract Complex PC1
         try:
@@ -325,6 +213,20 @@ class WifiSensingEngine:
         windowed_signal = pc1_complex_signal * np.hanning(self.history_len)
         fft_complex = np.fft.fftshift(np.fft.fft(windowed_signal, n=self.doppler_bins))
         doppler_power_spectrum = np.abs(fft_complex) ** 2
+
+        # Extract MTI-filtered peak Doppler frequency shift (0 Hz when quiet/resting)
+        freq_axis = np.linspace(-50.0, 50.0, self.doppler_bins)
+        peak_idx = int(np.argmax(doppler_power_spectrum))
+        peak_power = float(np.max(doppler_power_spectrum))
+
+        # Quiet threshold check: If spectral energy is low noise, doppler is 0.0 Hz
+        if peak_power < 15.0:
+            mti_doppler = 0.0
+        else:
+            mti_doppler = float(freq_axis[peak_idx])
+
+        self.doppler_peak_hz = mti_doppler
+        self.estimated_velocity_ms = abs(mti_doppler) * 0.06
 
         # Convert to dB scale
         doppler_power_db = 10.0 * np.log10(doppler_power_spectrum + 1e-6)
@@ -354,15 +256,15 @@ class WifiSensingEngine:
         has_antenna_data = (hasattr(self, "prev_rf_powers") and len(self.prev_rf_powers) > 0)
         is_hw_active = (live_csi is not None) if 'live_csi' in locals() and live_csi is not None else has_antenna_data
 
-        telemetry = {
+        telem = {
             "doppler_peak_hz": float(self.doppler_peak_hz),
             "estimated_velocity_ms": float(self.estimated_velocity_ms),
             "breathing_bpm": float(self.breathing_bpm),
             "status_str": self.status_str,
-            "activity_mode": self.activity_mode,
             "capture_mode": self.capture_mode,
-            "hardware_active": (self.capture_mode == "kernel_module_live" and is_hw_active),
+            "hardware_active": (self.capture_mode == "esp32_serial" and is_hw_active),
+            "csi_matrix": np.copy(self.csi_history[-1])
         }
 
-        csi_amplitudes = np.abs(csi_frame)
-        return csi_amplitudes, self.spectrogram_history, telemetry
+        csi_amplitudes = np.abs(self.csi_history[-1, 0, :])
+        return csi_amplitudes, self.spectrogram_history, telem

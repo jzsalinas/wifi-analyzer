@@ -21,11 +21,20 @@ import pyqtgraph as pg
 
 from wifi_analyzer.rf_math import (
     generate_gaussian_curve, generate_ofdm_mask_curve, compute_cumulative_spectrum,
-    generate_non_wifi_interferer_curve, analyze_channel_congestion, channel_to_freq, freq_to_channel,
+    analyze_channel_congestion, channel_to_freq, freq_to_channel,
     CHANNELS_2_4GHZ, RECOMMENDED_5GHZ_CHANNELS, DEFAULT_NOISE_FLOOR_DBM
 )
 from wifi_analyzer.scanner import ScanWorker, convert_dbm_to_percent, LinuxIntelSpectralScanner
 from wifi_analyzer.sensing import WifiSensingEngine
+
+# Import OpenGL 3D visualizer module safely
+try:
+    import pyqtgraph.opengl as gl
+    HAS_OPENGL_3D = True
+except Exception:
+    HAS_OPENGL_3D = False
+
+from wifi_analyzer.spatial_3d import Spatial3DEngine, HumanAvatar3DSkeleton
 
 # Configure PyQtGraph global options for dark theme & OpenGL GPU acceleration
 pg.setConfigOption("background", "#090b10")
@@ -36,11 +45,11 @@ pg.setConfigOptions(antialias=True)
 
 
 class SpectrumAnalyzerWindow(QMainWindow):
-    """Main Application Window for Wi-Fi Spectrum Analyzer Simulator."""
+    """Main Application Window for Wi-Fi Spectrum Analyzer."""
 
-    def __init__(self, force_simulated: bool = False, scan_interval: float = 3.0):
+    def __init__(self, scan_interval: float = 3.0):
         super().__init__()
-        self.setWindowTitle("Analizador de Espectro Wi-Fi Simulado & Radar Pasivo CSI v1.0")
+        self.setWindowTitle("Analizador de Espectro Wi-Fi & Radar Pasivo CSI v1.0")
         self.resize(1280, 850)
         self.setMinimumSize(960, 640)
 
@@ -65,12 +74,24 @@ class SpectrumAnalyzerWindow(QMainWindow):
         self.sensing_engine = WifiSensingEngine()
         self.sensing_active = True
 
+        # 3D Spatial Engine & Human Avatar Kinematics State
+        self.spatial_3d_engine = Spatial3DEngine()
+        self.avatar_skeleton = HumanAvatar3DSkeleton()
+        self.gl_view = None
+        self.gl_joints_item = None
+        self.gl_bones_item = None
+        self.gl_particles_item = None
+        self.gl_router_node = None
+        self.gl_laptop_node = None
+
         # Setup UI layout and styling
         self._apply_theme()
         self._init_ui()
 
+        # Hardware mode is natively handled in sensing engine now
+
         # Scanner thread setup
-        self.worker = ScanWorker(interval_sec=scan_interval, simulated=force_simulated)
+        self.worker = ScanWorker(interval_sec=scan_interval)
         self.worker.scan_completed.connect(self._on_scan_completed)
         self.worker.fft_completed.connect(self._on_fft_completed)
         self.worker.scan_error.connect(self._on_scan_error)
@@ -81,9 +102,6 @@ class SpectrumAnalyzerWindow(QMainWindow):
         self.anim_timer.setInterval(25)  # 40 Hz / 25 ms
         self.anim_timer.timeout.connect(self._on_animation_tick)
         self.anim_timer.start()
-
-        # Update UI switch state
-        self.simulated_checkbox.setChecked(self.worker.simulated)
 
     def _apply_theme(self):
         """Applies a sleek, dark oscilloscope/spectrum analyzer Qt stylesheet."""
@@ -238,7 +256,11 @@ class SpectrumAnalyzerWindow(QMainWindow):
 
         # --- Tab 2: 🦇 Wi-Fi Sensing & Radar Pasivo ---
         tab2_widget = self._create_wifi_sensing_tab()
-        self.main_tabs.addTab(tab2_widget, "🦇 Wi-Fi Sensing & Radar Pasivo (Micro-Doppler)")
+        self.main_tabs.addTab(tab2_widget, "🦇 Radar Pasivo (Micro-Doppler)")
+
+        # --- Tab 3: 🌐 Avatar Humano 3D & Radar Espacial ---
+        tab3_widget = self._create_3d_avatar_tab()
+        self.main_tabs.addTab(tab3_widget, "🌐 Radar Espacial 3D")
 
         main_layout.addWidget(self.main_tabs)
         self.statusBar().showMessage("Inicializando escáner de espectro y motor de radar Wi-Fi Sensing...")
@@ -286,10 +308,7 @@ class SpectrumAnalyzerWindow(QMainWindow):
         self.peak_checkbox.toggled.connect(self._on_toggles_changed)
         row1_layout.addWidget(self.peak_checkbox)
 
-        self.simulated_checkbox = QCheckBox("Modo Demo / Simulado")
-        self.simulated_checkbox.setToolTip("Activa generador de redes sintéticas para pruebas sin tarjeta Wi-Fi o en VM")
-        self.simulated_checkbox.toggled.connect(self._on_simulated_toggled)
-        row1_layout.addWidget(self.simulated_checkbox)
+
 
         row1_layout.addStretch()
         main_ctrl_layout.addLayout(row1_layout)
@@ -298,18 +317,7 @@ class SpectrumAnalyzerWindow(QMainWindow):
         row2_layout = QHBoxLayout()
         row2_layout.setSpacing(12)
 
-        row2_layout.addWidget(QLabel("Interferencia No-WiFi:"))
-        self.non_wifi_combo = QComboBox()
-        self.non_wifi_combo.addItems([
-            "Ninguna",
-            "Horno Microondas (2.45 GHz)",
-            "Bluetooth FHSS (Hopping)",
-            "Cámara Inalámbrica FM",
-            "Radar DFS (5.6 GHz)"
-        ])
-        self.non_wifi_combo.setToolTip("Simula señales interferentes que no usan protocolo Wi-Fi pero ocupan el espectro ISM")
-        self.non_wifi_combo.currentIndexChanged.connect(self._on_toggles_changed)
-        row2_layout.addWidget(self.non_wifi_combo)
+
 
         row2_layout.addWidget(QLabel("Intervalo:"))
         self.interval_spin = QDoubleSpinBox()
@@ -506,11 +514,6 @@ class SpectrumAnalyzerWindow(QMainWindow):
         self.show_peak_hold = self.peak_checkbox.isChecked()
         self._render_spectrum_curves()
 
-    def _on_simulated_toggled(self, checked: bool):
-        self.worker.set_simulated(checked)
-        mode_str = "Modo SIMULADOR (Demo)" if checked else "Modo HARDWARE REAL"
-        self.statusBar().showMessage(f"Cambiado a {mode_str}")
-
     def _on_interval_changed(self, val: float):
         self.worker.set_interval(val)
 
@@ -548,8 +551,19 @@ class SpectrumAnalyzerWindow(QMainWindow):
 
         if self.fft_plot_item:
             self.plot_widget.removeItem(self.fft_plot_item)
+            self.fft_plot_item = None
         if self.fft_hud_badge:
             self.plot_widget.removeItem(self.fft_hud_badge)
+            self.fft_hud_badge = None
+            
+        if powers is None:
+            # Sudo / permissions / not supported error
+            self.fft_hud_badge = pg.TextItem(text="⚠️ FFT Hardware NO Disponible (Faltan Permisos Sudo o Driver)", color="#ff4444", anchor=(1, 0))
+            self.fft_hud_badge.setFont(QFont("Consolas", 10, QFont.Weight.Bold))
+            max_f = freqs[-1] if len(freqs) > 0 else 2495.0
+            self.fft_hud_badge.setPos(max_f, -22.0)
+            self.plot_widget.addItem(self.fft_hud_badge)
+            return
 
         fft_pen = pg.mkPen(color="#00ffff", width=2.0, style=Qt.PenStyle.SolidLine)
         fill_color = QColor("#00ffff")
@@ -593,18 +607,9 @@ class SpectrumAnalyzerWindow(QMainWindow):
         """High-speed animation tick (40 Hz) for smooth signal gliding & continuous RF breathing jitter."""
         if self.ap_data_list:
             for ap in self.ap_data_list:
-                curr = ap.get("current_rssi", -70.0)
-                targ = ap.get("target_rssi", curr)
-                diff = targ - curr
-
-                if abs(diff) > 0.05:
-                    ap["current_rssi"] = curr + diff * 0.15
-                else:
-                    ap["current_rssi"] = targ
-
-                # Add subtle natural RF thermal breathing jitter (+-0.25 dBm)
-                jitter = random.uniform(-0.25, 0.25)
-                ap["display_rssi"] = ap["current_rssi"] + jitter
+                # Direct assignment: no simulated smoothing, no artificial jitter
+                ap["current_rssi"] = ap.get("target_rssi", -70.0)
+                ap["display_rssi"] = ap["current_rssi"]
 
             # Re-render RF curves on Tab 1
             self._render_spectrum_curves()
@@ -628,7 +633,7 @@ class SpectrumAnalyzerWindow(QMainWindow):
                     title_str = "🛑 2. HARDWARE DESACTIVADO: Antena Wi-Fi Sin Señal"
                     self.telem_status_label.setStyleSheet("font-size: 15px; font-weight: bold; color: #ff0055;")
             else:
-                title_str = "🧪 2. ESPECTROGRAMA STFT: SIMULACIÓN MATEMÁTICA"
+                title_str = "🧪 2. ESPECTROGRAMA STFT"
                 self.telem_status_label.setStyleSheet("font-size: 15px; font-weight: bold; color: #00ff88;")
 
             self.doppler_plot_widget.setTitle(title_str)
@@ -636,6 +641,46 @@ class SpectrumAnalyzerWindow(QMainWindow):
             self.telem_doppler_label.setText(f"Doppler Pico: {telem['doppler_peak_hz']:.1f} Hz")
             self.telem_vel_label.setText(f"Velocidad: {telem['estimated_velocity_ms']:.2f} m/s")
             self.telem_resp_label.setText(f"Respiración: {telem['breathing_bpm']:.0f} BPM")
+
+        # Update 3D Spatial Radar (1. Laptop, 2. Router, 3. Red Targets in Motion)
+        if hasattr(self, "spatial_3d_engine"):
+            # Filter APs by the UI selected band to allow physical frequency experimentation
+            if self.current_band == "2.4GHz":
+                active_aps = [ap for ap in self.ap_data_list if ap.get("band") == "2.4GHz" or ap.get("channel", 1) <= 14]
+            elif self.current_band == "5GHz":
+                active_aps = [ap for ap in self.ap_data_list if ap.get("band") == "5GHz" or ap.get("channel", 1) > 14]
+            else:
+                active_aps = self.ap_data_list
+
+            max_rssi = float(np.max([ap.get("display_rssi", -70.0) for ap in active_aps])) if active_aps else -65.0
+            doppler_hz = telem.get("doppler_peak_hz", 0.0) if 'telem' in locals() else 0.0
+
+            # 1. Update 3D Router Node Position (Yellow Sphere)
+            rx, ry, rz, raz, rconf = self.spatial_3d_engine.estimate_router_3d_position(
+                max_rssi, self.sensing_engine.csi_history
+            )
+            if hasattr(self, "gl_router_node") and self.gl_router_node is not None:
+                self.gl_router_node.setData(pos=np.array([[rx, ry, rz]], dtype=np.float32))
+
+            # 2. Update 3D Red Moving Targets (Puntos Rojos en Movimiento)
+            red_targets, red_trail, red_particles, info = self.spatial_3d_engine.update_targets(
+                self.sensing_engine.csi_history, doppler_hz, max_rssi
+            )
+
+            if hasattr(self, "gl_red_targets_item") and self.gl_red_targets_item is not None:
+                self.gl_red_targets_item.setData(pos=red_targets)
+                self.gl_red_trail_item.setData(pos=red_trail)
+                self.gl_red_particles_item.setData(pos=red_particles)
+
+            # 3. Update HUD Labels
+            if hasattr(self, "lbl_3d_coords") and self.lbl_3d_coords is not None:
+                self.lbl_3d_coords.setText(f"💻 Laptop (Centro) | 📡 Router: {max_rssi:.1f} dBm | Distancia: {np.sqrt(rx**2 + ry**2):.1f}m (X: {rx:+.1f} | Y: {ry:+.1f})")
+                if info["target_count"] > 0:
+                    status_str = f"🔴 {info['target_count']} Cuerpos en Movimiento DETECTADOS (Puntos Rojos en Vivo)"
+                else:
+                    status_str = "🟢 Espacio en Reposo Absoluto (0 Cuerpos en movimiento)"
+                self.lbl_3d_geometry.setText(f"📐 {status_str} | Vel: {info['velocity_ms']:.2f} m/s")
+                self.lbl_3d_confidence.setText(f"🎯 Confianza Radar: {rconf:.0f}% | Banda: {self.current_band} (Intel AX201 MIMO 2x2)")
 
     def _on_scan_error(self, err_msg: str):
         self.statusBar().showMessage(f"Error durante el escaneo: {err_msg}")
@@ -720,38 +765,6 @@ class SpectrumAnalyzerWindow(QMainWindow):
                 "freq_axis": freq_axis,
                 "curve_dbm": curve_dbm
             })
-
-        # Render Non-WiFi Interferer if selected
-        non_wifi_idx = self.non_wifi_combo.currentIndex()
-        if non_wifi_idx > 0:
-            interferer_keys = ["none", "microwave", "bluetooth", "video_cam", "radar_5g"]
-            itype = interferer_keys[non_wifi_idx]
-            inter_curve, inter_label, inter_fc, inter_color = generate_non_wifi_interferer_curve(freq_axis, itype)
-
-            if np.max(inter_curve) > DEFAULT_NOISE_FLOOR_DBM + 1.0:
-                all_curves_dbm.append(inter_curve)
-                ipen = pg.mkPen(color=QColor(inter_color), width=2.5, style=Qt.PenStyle.DashDotLine)
-                if self.show_fill:
-                    fcolor = QColor(inter_color)
-                    fcolor.setAlpha(80)
-                    ibrush = QBrush(fcolor)
-                    iplot = self.plot_widget.plot(freq_axis, inter_curve, pen=ipen, fillLevel=-100, fillBrush=ibrush)
-                else:
-                    iplot = self.plot_widget.plot(freq_axis, inter_curve, pen=ipen)
-
-                peak_val = np.max(inter_curve)
-                itext = pg.TextItem(text=f"{inter_label}\n({peak_val:.0f}dBm)", color=QColor(inter_color), anchor=(0.5, 1.1))
-                itext.setPos(inter_fc, peak_val)
-                itext.setFont(QFont("Consolas", 9, QFont.Weight.Bold))
-                self.plot_widget.addItem(itext)
-
-                self.curve_items.append({
-                    "ap": {"ssid": inter_label, "bssid": "NO-WIFI", "rssi": peak_val, "channel": freq_to_channel(inter_fc)[0], "freq_mhz": inter_fc, "bandwidth_mhz": 20.0, "security": "Non-WiFi RF", "band": freq_to_channel(inter_fc)[1]},
-                    "curve_item": iplot,
-                    "text_item": itext,
-                    "freq_axis": freq_axis,
-                    "curve_dbm": inter_curve
-                })
 
         # Render Total Cumulative Energy Envelope if enabled
         if self.show_cumulative and all_curves_dbm:
@@ -961,36 +974,12 @@ class SpectrumAnalyzerWindow(QMainWindow):
         title.setStyleSheet("color: #00e5ff;")
         ctrl_layout.addWidget(title)
 
-        ctrl_layout.addWidget(QLabel("Origen:"))
-        self.capture_source_combo = QComboBox()
-        self.capture_source_combo.addItems([
-            "Simulación Matemática (Perfiles)",
-            "⚡ Hardware Real (Módulo Kernel /proc/iwlwifi_csi)"
-        ])
-        self.capture_source_combo.currentIndexChanged.connect(self._on_capture_source_changed)
-        ctrl_layout.addWidget(self.capture_source_combo)
-
-        ctrl_layout.addWidget(QLabel("Actividad:"))
-        self.sensing_mode_combo = QComboBox()
-        self.sensing_mode_combo.addItems([
-            "🚶 Persona Caminando (Doppler ±15 Hz)",
-            "🧘 Reposo / Monitoreo Respiratorio (~0.3 Hz / 16 BPM)",
-            "🚨 Caída Súbita (Ráfaga de Aceleración Vertical)",
-            "👋 Gesto de Mano (Sensor Gestual ±25 Hz)"
-        ])
-        self.sensing_mode_combo.currentIndexChanged.connect(self._on_sensing_mode_changed)
-        ctrl_layout.addWidget(self.sensing_mode_combo)
-
         ctrl_layout.addWidget(QLabel("Mapa de Color:"))
         self.colormap_combo = QComboBox()
         self.colormap_combo.addItems(["Neón Radar Oscuro", "Viridis", "Inferno", "Plasma"])
         self.colormap_combo.currentIndexChanged.connect(self._on_colormap_changed)
         ctrl_layout.addWidget(self.colormap_combo)
 
-        self.trigger_burst_btn = QPushButton("💥 Probar Reacción Física")
-        self.trigger_burst_btn.setStyleSheet("background-color: #ff007f; color: #ffffff; font-weight: bold;")
-        self.trigger_burst_btn.clicked.connect(lambda: self.sensing_engine.trigger_motion_burst(35.0))
-        ctrl_layout.addWidget(self.trigger_burst_btn)
 
         self.sensing_play_btn = QPushButton("⏸ Pausar Radar")
         self.sensing_play_btn.setCheckable(True)
@@ -1034,7 +1023,7 @@ class SpectrumAnalyzerWindow(QMainWindow):
         telem_group = QGroupBox("📊 Telemetría de Sensado Wi-Fi & Estado de Actividad Humana")
         telem_layout = QHBoxLayout(telem_group)
 
-        self.telem_status_label = QLabel("🚶 Persona Caminando en la Habitación")
+        self.telem_status_label = QLabel("Esperando Inicialización...")
         self.telem_status_label.setStyleSheet("font-size: 15px; font-weight: bold; color: #00ff88;")
         telem_layout.addWidget(self.telem_status_label)
 
@@ -1063,6 +1052,134 @@ class SpectrumAnalyzerWindow(QMainWindow):
         self._apply_sensing_colormap()
         return container
 
+    def _create_3d_avatar_tab(self) -> QWidget:
+        """Creates Tab 3: 🌐 Avatar Humano 3D & Radar Espacial (3D OpenGL Canvas + Kinematic Avatar)."""
+        tab_container = QWidget()
+        layout = QVBoxLayout(tab_container)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
+
+        # Top Control Bar for 3D Viewport
+        ctrl_frame = QFrame()
+        ctrl_frame.setStyleSheet("QFrame { background-color: #131722; border-radius: 8px; border: 1px solid #232838; }")
+        ctrl_layout = QHBoxLayout(ctrl_frame)
+        ctrl_layout.setContentsMargins(12, 8, 12, 8)
+
+        title_lbl = QLabel("🌐 RASTREO ESPACIAL 3D: LAPTOP, ROUTER Y CUERPOS EN MOVIMIENTO")
+        title_lbl.setFont(QFont("Segoe UI", 11, QFont.Weight.Bold))
+        title_lbl.setStyleSheet("color: #00ff88;")
+        ctrl_layout.addWidget(title_lbl)
+        ctrl_layout.addStretch()
+
+        # Camera Preset Buttons
+        cam_lbl = QLabel("🎥 Perspectiva 3D:")
+        cam_lbl.setStyleSheet("color: #a0a8c0; font-weight: bold;")
+        ctrl_layout.addWidget(cam_lbl)
+
+        btn_iso = QPushButton("📐 Perspectiva ISO")
+        btn_iso.clicked.connect(lambda: self._set_3d_camera("iso"))
+        ctrl_layout.addWidget(btn_iso)
+
+        btn_top = QPushButton("🔝 Vista Superior (Top-Down)")
+        btn_top.clicked.connect(lambda: self._set_3d_camera("top"))
+        ctrl_layout.addWidget(btn_top)
+
+        btn_front = QPushButton("👤 Vista Frontal")
+        btn_front.clicked.connect(lambda: self._set_3d_camera("front"))
+        ctrl_layout.addWidget(btn_front)
+
+        layout.addWidget(ctrl_frame)
+
+        # Main 3D Viewport Splitter
+        splitter = QSplitter(Qt.Orientation.Vertical)
+
+        if HAS_OPENGL_3D:
+            try:
+                self.gl_view = gl.GLViewWidget()
+                self.gl_view.setBackgroundColor("#080b12")
+                self.gl_view.setCameraPosition(distance=7.5, elevation=25, azimuth=-45)
+
+                # Add 3D Grid Floor (14m x 14m room)
+                grid = gl.GLGridItem()
+                grid.setSize(x=14, y=14, z=0)
+                grid.setSpacing(x=1.0, y=1.0, z=1.0)
+                grid.setColor((0, 229, 255, 60))
+                self.gl_view.addItem(grid)
+
+                # 1. 3D Laptop Antenna Node (Cyan Sphere at Center Origin 0, 0, 0.75m)
+                laptop_pos = np.array([[0.0, 0.0, 0.75]], dtype=np.float32)
+                self.gl_laptop_node = gl.GLScatterPlotItem(pos=laptop_pos, color=(0.0, 0.9, 1.0, 1.0), size=24, pxMode=True)
+                self.gl_view.addItem(self.gl_laptop_node)
+
+                # 2. 3D Wi-Fi Router Node (Yellow Sphere dynamically positioned by RSSI & MIMO AoA)
+                router_pos = np.array([[0.0, -6.5, 0.45]], dtype=np.float32)
+                self.gl_router_node = gl.GLScatterPlotItem(pos=router_pos, color=(1.0, 0.85, 0.0, 1.0), size=26, pxMode=True)
+                self.gl_view.addItem(self.gl_router_node)
+
+                # 3. 3D Moving Bodies / Red Targets (Puntos Rojos Neón - 0 iniciales)
+                red_init = np.zeros((0, 3), dtype=np.float32)
+                self.gl_red_targets_item = gl.GLScatterPlotItem(pos=red_init, color=(1.0, 0.1, 0.1, 1.0), size=24, pxMode=True)
+                self.gl_view.addItem(self.gl_red_targets_item)
+
+                # 3D Red Target Motion Trajectory Trail Line (Neon Red Line)
+                self.gl_red_trail_item = gl.GLLinePlotItem(pos=np.zeros((0, 3), dtype=np.float32), color=(1.0, 0.2, 0.2, 0.9), width=3.0, mode='lines')
+                self.gl_view.addItem(self.gl_red_trail_item)
+
+                # 3D Red RF Particle Scatter Cloud (Neon Red Particles)
+                self.gl_red_particles_item = gl.GLScatterPlotItem(pos=np.zeros((30, 3), dtype=np.float32), color=(1.0, 0.3, 0.3, 0.7), size=6, pxMode=True)
+                self.gl_view.addItem(self.gl_red_particles_item)
+
+                splitter.addWidget(self.gl_view)
+            except Exception as e:
+                fallback_lbl = QLabel(f"⚠️ OpenGL Error: {e}\nRepresentación 3D en modo seguro 2D.")
+                fallback_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                splitter.addWidget(fallback_lbl)
+        else:
+            fallback_lbl = QLabel("⚠️ PyOpenGL no disponible. La vista 3D requiere PyOpenGL.")
+            fallback_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            splitter.addWidget(fallback_lbl)
+
+        # Bottom Spatial Telemetry HUD
+        hud_box = QGroupBox("📡 Telemetría de Rastreo Tridimensional (Coordenadas Espaciales en Vivo)")
+        hud_layout = QHBoxLayout(hud_box)
+        hud_layout.setContentsMargins(16, 10, 16, 10)
+
+        self.lbl_3d_coords = QLabel("📍 Coordenadas 3D (X, Y, Z): X: +0.00 m | Y: 2.20 m | Z: 1.00 m")
+        self.lbl_3d_coords.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
+        self.lbl_3d_coords.setStyleSheet("color: #00ff88;")
+        hud_layout.addWidget(self.lbl_3d_coords)
+
+        hud_layout.addStretch()
+
+        self.lbl_3d_geometry = QLabel("📐 Enlace: Distancia R: 2.20 m | Azimut: 0.0°")
+        self.lbl_3d_geometry.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
+        self.lbl_3d_geometry.setStyleSheet("color: #00e5ff;")
+        hud_layout.addWidget(self.lbl_3d_geometry)
+
+        hud_layout.addStretch()
+
+        self.lbl_3d_confidence = QLabel("🎯 Confianza de Rastreo: 96.5%")
+        self.lbl_3d_confidence.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
+        self.lbl_3d_confidence.setStyleSheet("color: #ffaa00;")
+        hud_layout.addWidget(self.lbl_3d_confidence)
+
+        splitter.addWidget(hud_box)
+        splitter.setSizes([600, 120])
+
+        layout.addWidget(splitter)
+        return tab_container
+
+    def _set_3d_camera(self, mode: str):
+        """Sets quick preset camera positions for 3D Viewport."""
+        if not hasattr(self, "gl_view") or self.gl_view is None:
+            return
+        if mode == "iso":
+            self.gl_view.setCameraPosition(distance=6.8, elevation=25, azimuth=-45)
+        elif mode == "top":
+            self.gl_view.setCameraPosition(distance=6.8, elevation=89, azimuth=0)
+        elif mode == "front":
+            self.gl_view.setCameraPosition(distance=6.8, elevation=5, azimuth=0)
+
     def _apply_sensing_colormap(self):
         cmap_name = self.colormap_combo.currentText()
         if "Viridis" in cmap_name:
@@ -1084,21 +1201,6 @@ class SpectrumAnalyzerWindow(QMainWindow):
 
         self.doppler_img_item.setLookupTable(cmap.getLookupTable(start=0.0, stop=1.0, alpha=False))
 
-    def _on_capture_source_changed(self, index: int):
-        if index == 1:
-            mode = "kernel_module_live"
-            self.sensing_mode_combo.setEnabled(False)
-            self.statusBar().showMessage("⚡ Hardware Real Activo: Capturando señales electromagnéticas del entorno en vivo (/proc/iwlwifi_csi)...")
-        else:
-            mode = "simulated"
-            self.sensing_mode_combo.setEnabled(True)
-            self.statusBar().showMessage("Modo de Sensado: Simulación de Actividades Humana")
-        self.sensing_engine.set_capture_mode(mode)
-
-    def _on_sensing_mode_changed(self, index: int):
-        modes = ["walking", "still", "fall", "gesture"]
-        if index < len(modes):
-            self.sensing_engine.set_activity_mode(modes[index])
 
     def _on_colormap_changed(self, index: int):
         self._apply_sensing_colormap()
@@ -1113,9 +1215,7 @@ class SpectrumAnalyzerWindow(QMainWindow):
             self.sensing_play_btn.setStyleSheet("")
 
     def _on_radar_mouse_moved(self, pos):
-        if hasattr(self, 'doppler_plot_widget') and self.doppler_plot_widget.sceneBoundingRect().contains(pos):
-            self.sensing_engine.trigger_motion_burst(16.0)
-
+        pass
     def closeEvent(self, event):
         """Clean shutdown of background scan worker thread and process termination."""
         import os

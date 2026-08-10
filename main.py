@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """
-Wi-Fi Spectrum Analyzer Simulator - Main Launcher
+Wi-Fi Spectrum Analyzer - Main Launcher
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-Executes the desktop application. Supports command-line options for forced simulation mode
-or custom scan intervals.
+Executes the desktop application.
 
 Usage:
-    python main.py [--simulated] [--interval 3.0]
+    python main.py [--interval 3.0]
 """
 
 import sys
@@ -26,11 +25,7 @@ def main():
         if user_buses:
             os.environ["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={user_buses[0]}"
 
-    parser = argparse.ArgumentParser(description="Wi-Fi Spectrum Analyzer Simulator (PyQt6/PyQtGraph)")
-    parser.add_argument(
-        "-s", "--simulated", action="store_true",
-        help="Force simulated synthetic AP mode (ideal for testing without Wi-Fi card or in VMs)"
-    )
+    parser = argparse.ArgumentParser(description="Wi-Fi Spectrum Analyzer (PyQt6/PyQtGraph)")
     parser.add_argument(
         "-i", "--interval", type=float, default=3.0,
         help="Scan interval loop in seconds (default: 3.0)"
@@ -40,10 +35,10 @@ def main():
 
     # Initialize Qt Application
     app = QApplication(sys.argv)
-    app.setApplicationName("Wi-Fi Spectrum Analyzer Simulator")
+    app.setApplicationName("Wi-Fi Spectrum Analyzer")
     app.setStyle("Fusion")
 
-    window = SpectrumAnalyzerWindow(force_simulated=args.simulated, scan_interval=args.interval)
+    window = SpectrumAnalyzerWindow(scan_interval=args.interval)
     window.show()
 
     sys.exit(app.exec())
