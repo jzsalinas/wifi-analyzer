@@ -38,6 +38,14 @@ Inicialmente, este proyecto buscaba extraer datos CSI nativos desde una tarjeta 
 
 ---
 
+### Pestaña 3: Radar Espacial 3D
+1. **Mapeo Espacial**:
+   - Detección de presencia y movimiento en el espacio.
+   - Traduce las variaciones de fase y amplitud del CSI en coordenadas espaciales o estimaciones de posicionamiento.
+   - Preparado para interactuar con la topología de múltiples antenas del ESP32-S3 para estimación del Ángulo de Llegada (AoA).
+
+---
+
 ## Hardware Soportado: ESP32-S3 (Wi-Fi Sensing)
 
 Para recolectar la Información de Estado del Canal (CSI), este proyecto requiere un microcontrolador **ESP32-S3** conectado vía cable USB (Puerto Serie) a la computadora. El firmware del ESP32 debe estar programado usando `esp-idf` para capturar y enviar la trama `CSI_DATA` por su consola UART (921600 baudios sugeridos).
@@ -62,7 +70,7 @@ sudo ./venv/bin/python main.py
 ```
 
 - Pestaña 1: Examina el espectro de radiofrecuencia de las APs locales.
-- Pestaña 2: Selecciona **`Hardware Real (ESP32-S3 Serial)`** para iniciar las pruebas de sensado pasivo con tu placa ESP32.
+- Pestaña 2 y 3: Selecciona **`Hardware Real (ESP32-S3 Serial)`** para iniciar las pruebas de sensado pasivo y mapeo espacial 3D con tu placa ESP32.
 
 ---
 
@@ -76,7 +84,8 @@ wifi-analyzer/
 │   ├── scanner.py              # Escáner asíncrono e interfaz iw/nmcli/Intel FFT
 │   ├── rf_math.py              # Modelo espectral Gaussiana / OFDM / Ruido Térmico
 │   ├── sensing.py              # Motor Wi-Fi Sensing, STFT Doppler, Filtro MTI y Lector CSI
-│   └── gui.py                  # UI PyQt6 + PyQtGraph en 2 Pestañas
+│   ├── spatial_3d.py           # Motor de renderizado 3D para Avatar y Radar Espacial
+│   └── gui.py                  # UI PyQt6 + PyQtGraph en 3 Pestañas
 ├── requirements.txt            # Dependencias de Python
 ├── LICENSE                     # Licencia MIT
 └── README.md                   # Documentación del proyecto
