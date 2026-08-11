@@ -43,3 +43,6 @@ MOK.der
 
 # AGENTS
 .agents/
+
+# Binarios descargados
+bin/
