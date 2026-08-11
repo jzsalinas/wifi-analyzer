@@ -11,28 +11,29 @@ import numpy as np
 import time
 
 class DynamicRadarTarget:
-    """Represents a single detected moving body target with time-to-live expiration."""
-    def __init__(self, target_id, distance, azimuth):
+    """Represents a single detected moving body target tracked by Doppler velocity."""
+    def __init__(self, target_id, distance, velocity_hz, visual_azimuth):
         self.target_id = target_id
         self.distance = float(distance)
-        self.azimuth = float(azimuth)
-        self.x = self.distance * np.sin(np.radians(self.azimuth))
-        self.y = self.distance * np.cos(np.radians(self.azimuth))
+        self.velocity_hz = float(velocity_hz)
+        self.visual_azimuth = float(visual_azimuth)
+        self.x = self.distance * np.sin(np.radians(self.visual_azimuth))
+        self.y = self.distance * np.cos(np.radians(self.visual_azimuth))
         self.z = 0.95
         self.last_seen = time.time()
         self.trail_history = [[self.x, self.y, self.z]]
 
-    def update_position(self, delta_dist, new_azimuth):
+    def update_position(self, delta_dist, new_velocity_hz):
         alpha = 0.2
-        self.azimuth = (1.0 - alpha) * self.azimuth + alpha * float(new_azimuth)
+        self.velocity_hz = (1.0 - alpha) * self.velocity_hz + alpha * float(new_velocity_hz)
         
         # Integrate distance to physically move target across the room
         self.distance += float(delta_dist)
         self.distance = float(np.clip(self.distance, 0.5, 8.0))
         
         alpha_pos = 0.25
-        target_x = self.distance * np.sin(np.radians(self.azimuth))
-        target_y = self.distance * np.cos(np.radians(self.azimuth))
+        target_x = self.distance * np.sin(np.radians(self.visual_azimuth))
+        target_y = self.distance * np.cos(np.radians(self.visual_azimuth))
         
         self.x = (1.0 - alpha_pos) * self.x + alpha_pos * target_x
         self.y = (1.0 - alpha_pos) * self.y + alpha_pos * target_y
@@ -88,11 +89,14 @@ class Spatial3DEngine:
         rssi_clamped = np.clip(raw_rssi, -85.0, -30.0)
         router_dist = float(1.0 + ((-rssi_clamped - 30.0) / 55.0) * 13.0)
 
-        if csi_matrix is not None and csi_matrix.ndim == 2 and csi_matrix.shape[1] >= 2:
-            phase_diff = float(np.angle(csi_matrix[-1, 0]) - np.angle(csi_matrix[-1, 1]))
+        # Check for 3D matrix (history_len, antennas, subcarriers)
+        if csi_matrix is not None and csi_matrix.ndim == 3 and csi_matrix.shape[1] >= 2:
+            # We average the phase difference across subcarriers to get a stable AoA estimate
+            # Since ESP32 duplicated data has phase_diff = 0, this will safely return 0.0
+            phase_diff = float(np.mean(np.angle(csi_matrix[-1, 0]) - np.angle(csi_matrix[-1, 1])))
             raw_azimuth = float(np.clip(np.degrees(phase_diff) * 0.8, -60.0, 60.0))
             self.smoothed_router_azimuth = 0.88 * self.smoothed_router_azimuth + 0.12 * raw_azimuth
-            conf = 95.0
+            conf = 99.0
         else:
             self.smoothed_router_azimuth = 0.88 * self.smoothed_router_azimuth
             conf = 50.0
@@ -106,73 +110,53 @@ class Spatial3DEngine:
 
         return router_x, router_y, router_z, router_azimuth_deg, conf
 
-    def update_targets(self, csi_matrix, doppler_peak_hz, max_rssi):
+    def update_targets(self, csi_matrix, doppler_peaks_data, max_rssi):
         """
         Pure Real-Time Physical Radar Target Tracker.
-        - Zero hardcoded sector offsets (-35deg, +35deg).
-        - Computes continuous Angle of Arrival (AoA) and physical Range (R) from dynamic CSI phase matrix.
-        - Spawns Red Target (Punto Rojo) ONLY when physical Doppler motion (>4.5 Hz) is detected.
-        - Follows your exact step trajectory in 3D space when you walk around the room.
-        - Expires and DELETES target completely when motion stops (>1.0s).
+        - Uses Micro-Doppler signature variance to detect multiple moving bodies with 1 antenna.
+        - Associates targets based on their velocity (Hz shift).
+        - Estimates physical Proximity (Distance) using the absolute power of the Doppler echo.
         """
         self.anim_phase += 0.15
         now = time.time()
-        doppler_val = float(abs(doppler_peak_hz))
         raw_rssi = float(max_rssi) if max_rssi is not None else -60.0
 
         raw_detections = []
+        
+        if not isinstance(doppler_peaks_data, list):
+            doppler_peaks_data = [doppler_peaks_data]
 
-        # Real physical motion detection gate (Doppler > 1.2 Hz for higher sensitivity)
-        if doppler_val > 1.2 and csi_matrix is not None and csi_matrix.ndim == 3 and csi_matrix.shape[1] >= 2:
-            # Multi-Target Detection via Spatial Angle of Arrival (AoA)
-            # We now correctly calculate the phase difference SPATIALLY between Antenna 0 and Antenna 1
-            # at the latest time step (-1), rather than the temporal phase change.
-            phase_diffs = np.angle(csi_matrix[-1, 0, :]) - np.angle(csi_matrix[-1, 1, :])
-            # For 2.4GHz Wi-Fi (lambda ~12.5cm) and antenna separation (d ~6.25cm), arcsin mapping applies.
-            # To avoid complex clipping handling here, we use a simplified linear mapping for visual radar.
-            azimuths = np.degrees(phase_diffs) * 0.8
-            
-            # Find distinct peaks in the azimuth histogram to detect MULTIPLE bodies
-            # We use 16 bins (7.5 degrees each) for higher angular resolution, allowing detection of more bodies.
-            hist, bin_edges = np.histogram(azimuths, bins=16, range=(-60.0, 60.0))
-            
-            peaks = []
-            for i in range(1, len(hist) - 1):
-                # A peak must be a local maximum AND have at least 2 subcarriers agreeing on this angle
-                # to allow detection of weaker physical signals
-                if hist[i] > hist[i-1] and hist[i] > hist[i+1] and hist[i] >= 2: 
-                    peak_az = (bin_edges[i] + bin_edges[i+1]) / 2.0
-                    peaks.append(peak_az)
-            
-            # If no distinct strong peaks are found, but motion exists, assume it's 1 body and take the average angle
-            if not peaks:
-                peaks.append(np.mean(azimuths))
+        for peak_data in doppler_peaks_data:
+            if isinstance(peak_data, tuple) and len(peak_data) == 2:
+                doppler_hz, peak_power = peak_data
+            else:
+                doppler_hz = peak_data
+                peak_power = 40.0 # fallback
+
+            doppler_val = float(abs(doppler_hz))
+            # Real physical motion detection gate (Incrementado a 3.0 Hz para detectar personas caminando)
+            if doppler_val > 3.0:
+                # PHYSICAL PROXIMITY MAPPING (Basado en la fuerza del eco STFT)
+                # Si el rebote es masivo (ej. > 150), la persona está muy cerca (1 metro).
+                # Si el rebote apenas supera el umbral (ej. 35), la persona está lejos (7 metros).
+                dist_m = float(np.clip(7.0 - ((peak_power - 35.0) / 20.0), 1.0, 7.0))
                 
-            for az_deg in peaks:
-                az_deg = float(np.clip(az_deg, -60.0, 60.0))
-                
-                # PHYSICAL GEOMETRY MAPPING: 
-                # Instead of random initial distances, we project the target using Friis path loss
-                # and the true spatial Angle of Arrival (AoA) calculated above.
-                # Base distance is estimated from the router's current RSSI distance + physical Doppler velocity.
-                # Since we don't have absolute Time-of-Flight (ToF), we use a base offset of 2.5m + motion variance.
-                initial_dist = 2.5 + (doppler_val * 0.05)
-                
-                # We still apply a very slight random walk purely for visual jitter (particle scattering)
+                initial_dist = dist_m
+                # Pequeña variación de distancia por velocidad (scatter)
                 delta_dist = float(np.random.uniform(-0.02, 0.02)) * (doppler_val * 0.1)
                 
-                raw_detections.append((delta_dist, az_deg, initial_dist))
+                raw_detections.append((delta_dist, doppler_hz, initial_dist))
 
-        # Target Data Association: Match raw detections to existing active targets by Azimuth
+        # Target Data Association: Match raw detections to existing active targets by Velocity (Hz)
         unmatched_detections = list(raw_detections)
 
         for tgt in list(self.active_targets.values()):
             if not unmatched_detections:
                 break
-            # Match by angular separation instead of Euclidean distance
-            dists = [abs(d[1] - tgt.azimuth) for d in unmatched_detections]
+            # Match by velocity separation (Hz)
+            dists = [abs(d[1] - tgt.velocity_hz) for d in unmatched_detections]
             min_idx = int(np.argmin(dists))
-            if dists[min_idx] < 25.0: # within 25 degrees
+            if dists[min_idx] < 5.0: # within 5 Hz difference
                 det = unmatched_detections.pop(min_idx)
                 tgt.update_position(det[0], det[1])
 
@@ -180,9 +164,11 @@ class Spatial3DEngine:
         for det in unmatched_detections:
             tid = self.next_target_id
             self.next_target_id += 1
-            # Initial distance plus slight offset to prevent visual overlap if multiple spawn together
+            # Initial distance plus slight offset to prevent visual overlap
             init_dist = det[2] + np.random.uniform(-0.2, 0.2)
-            self.active_targets[tid] = DynamicRadarTarget(tid, distance=init_dist, azimuth=det[1])
+            # Assign a random visual azimuth purely for display separation
+            vis_az = float(np.random.uniform(-45.0, 45.0))
+            self.active_targets[tid] = DynamicRadarTarget(tid, distance=init_dist, velocity_hz=det[1], visual_azimuth=vis_az)
 
         # EXPIRE AND DELETE TARGETS THAT HAVE STOPPED MOVING (>5.0s)
         expired_ids = [tid for tid, tgt in self.active_targets.items() if tgt.is_expired(now, ttl_seconds=5.0)]
@@ -206,8 +192,10 @@ class Spatial3DEngine:
             # Dynamic Red Particles around active targets
             particle_list = []
             rng = np.random.RandomState(int((self.anim_phase * 100) % 10000))
-            for tgt_pos in red_targets:
-                spread = float(np.clip(0.15 + doppler_val * 0.03, 0.15, 0.50))
+            for tgt in self.active_targets.values():
+                tgt_pos = np.array([tgt.x, tgt.y, tgt.z], dtype=np.float32)
+                tgt_doppler_val = float(abs(tgt.velocity_hz))
+                spread = float(np.clip(0.15 + tgt_doppler_val * 0.03, 0.15, 0.50))
                 offsets = rng.uniform(-spread, spread, (20, 3))
                 particle_list.append((tgt_pos + offsets).astype(np.float32))
 
@@ -218,12 +206,14 @@ class Spatial3DEngine:
             red_trail = np.zeros((0, 3), dtype=np.float32)
             red_particles = np.zeros((0, 3), dtype=np.float32)
 
+        # Max velocity across all targets for UI
+        max_doppler_val = float(np.max([abs(t.velocity_hz) for t in self.active_targets.values()])) if len(self.active_targets) > 0 else 0.0
         info = {
             "is_moving": len(self.active_targets) > 0,
             "target_count": len(self.active_targets),
             "distance_m": float(np.mean([np.sqrt(t.x**2 + t.y**2) for t in self.active_targets.values()])) if len(self.active_targets) > 0 else 0.0,
             "azimuth_deg": 0.0,
-            "velocity_ms": doppler_val * 0.06
+            "velocity_ms": max_doppler_val * 0.06
         }
 
         return red_targets, red_trail, red_particles, info

@@ -31,8 +31,60 @@ class ESP32CSIReceiver:
         self.connected = False
         self.data_queue = queue.Queue(maxsize=10)
         self._stop_event = threading.Event()
-        self._thread = None
+        self.rx_thread = None
+        self.scanning = False
         self._connect()
+
+    def request_esp32_scan(self):
+        """
+        Envía un comando al ESP32 para pausar el radar CSI y realizar un escaneo activo de APs.
+        """
+        if not self.serial_conn or not self.serial_conn.is_open:
+            return []
+            
+        self.scanning = True
+        results = []
+        try:
+            # Vaciar el buffer de lectura
+            self.serial_conn.reset_input_buffer()
+            self.serial_conn.write(b"CMD:SCAN\n")
+            self.serial_conn.flush()
+            
+            # Bloquear y recolectar resultados (timeout de aprox 5 segundos)
+            start_t = time.time()
+            while time.time() - start_t < 5.0:
+                if self.serial_conn.in_waiting > 0:
+                    line = self.serial_conn.readline().decode('utf-8', errors='ignore').strip()
+                    if line == "SCAN_END":
+                        break
+                    if line.startswith("AP_DATA,"):
+                        parts = line.split(',')
+                        if len(parts) >= 4:
+                            results.append({
+                                'ssid': parts[1],
+                                'rssi': float(parts[2]),
+                                'channel': int(parts[3])
+                            })
+        except Exception as e:
+            print(f"[ESP32CSIReceiver] Error durante el escaneo activo: {e}")
+            
+        self.scanning = False
+        # Limpiar cualquier basura residual antes de volver a CSI
+        if self.serial_conn and self.serial_conn.is_open:
+            self.serial_conn.reset_input_buffer()
+            
+        return results
+
+    def set_channel(self, channel: int):
+        """
+        Envía un comando al ESP32 para cambiar el canal Wi-Fi al vuelo.
+        """
+        if self.serial_conn and self.serial_conn.is_open:
+            try:
+                self.serial_conn.write(f"CMD:CH:{channel}\n".encode('utf-8'))
+                self.serial_conn.flush()
+            except Exception as e:
+                print(f"[ESP32CSIReceiver] Error cambiando canal: {e}")
 
     def _connect(self):
         try:
@@ -49,6 +101,16 @@ class ESP32CSIReceiver:
         while not self._stop_event.is_set():
             if self.serial_conn and self.serial_conn.is_open:
                 try:
+                    # Si estamos escaneando activamente, pausamos el parseo CSI
+                    if self.scanning:
+                        time.sleep(0.1)
+                        continue
+
+                    # Auto-purgar el buffer si Python se queda atrás (anti-lag)
+                    if self.serial_conn.in_waiting > 65536:
+                        self.serial_conn.reset_input_buffer()
+                        continue
+
                     line = self.serial_conn.readline()
                     if line:
                         decoded = line.decode('utf-8', errors='ignore').strip()
@@ -113,6 +175,7 @@ class WifiSensingEngine:
         # Live Hardware Mode
         self.capture_mode = "esp32_serial"
         self.time_counter = 0.0
+        self.current_channel = 2
 
         # ESP32-S3 Serial receiver
         self.esp32_receiver = ESP32CSIReceiver(port="/dev/ttyACM0", baudrate=921600)
@@ -134,6 +197,14 @@ class WifiSensingEngine:
         # Initialize base multipath channel coefficients
         self.base_channel = np.exp(1j * np.random.uniform(0, 2 * np.pi, self.num_subcarriers))
 
+    def request_esp32_scan(self):
+        """Delegates the active scan request to the ESP32 receiver."""
+        return self.esp32_receiver.request_esp32_scan()
+
+    def set_channel(self, channel: int):
+        """Changes the listening channel of the ESP32 hardware."""
+        self.current_channel = channel
+        self.esp32_receiver.set_channel(channel)
 
     def update_live_rf_data(self, ap_list: List[Dict]):
         """
@@ -187,7 +258,7 @@ class WifiSensingEngine:
                 self.doppler_peak_hz = float(np.clip(doppler_shift, -50.0, 50.0))
                 self.estimated_velocity_ms = abs(self.doppler_peak_hz) * 0.06
             else:
-                self.status_str = "⚡ HARDWARE REAL: ESP32-S3 (Escuchando paquetes en Canal 7...)"
+                self.status_str = f"⚡ HARDWARE REAL: ESP32-S3 (Escuchando paquetes en Canal {self.current_channel}...)"
                 # REUSE LAST FRAME: Si no llegó un paquete nuevo este milisegundo,
                 # mantenemos el estado del canal anterior para no inyectar ceros (lo cual destruye el STFT)
                 csi_frame = self.csi_history[-1, :, :].copy()
@@ -224,16 +295,51 @@ class WifiSensingEngine:
 
         # Extract MTI-filtered peak Doppler frequency shift (0 Hz when quiet/resting)
         freq_axis = np.linspace(-50.0, 50.0, self.doppler_bins)
-        peak_idx = int(np.argmax(doppler_power_spectrum))
-        peak_power = float(np.max(doppler_power_spectrum))
+        
+        # Encontrar múltiples picos para detección multi-cuerpo
+        raw_peaks = []
+        max_power = float(np.max(doppler_power_spectrum))
+        for i in range(1, self.doppler_bins - 1):
+            # Ignoramos la franja central DC (índices 30 a 34 aprox, que es el ruido estático de paredes)
+            if 30 <= i <= 34:
+                continue
+                
+            # Buscar máximos locales que superen el piso de ruido dinámico y estén cerca del pico máximo
+            if doppler_power_spectrum[i] > doppler_power_spectrum[i-1] and doppler_power_spectrum[i] > doppler_power_spectrum[i+1]:
+                # Incrementado de 25.0 a 35.0 (ruido absoluto mayor) y de 20% a 40% (relativo al pico mayor)
+                if doppler_power_spectrum[i] > 35.0 and doppler_power_spectrum[i] > (max_power * 0.4):
+                    raw_peaks.append((i, doppler_power_spectrum[i]))
 
-        # Quiet threshold check: If spectral energy is low noise, doppler is 0.0 Hz
-        if peak_power < 15.0:
-            mti_doppler = 0.0
+        # Ordenar picos por potencia descendente
+        raw_peaks.sort(key=lambda x: x[1], reverse=True)
+        
+        peaks_hz = []
+        peaks_data = []
+        selected_indices = []
+        # Reducido a máximo 2 cuerpos (suele ser el límite realista en una habitación)
+        for idx, power in raw_peaks:
+            # Incrementado la separación a 5 bins (aprox 7.5 Hz) para evitar que brazos y piernas cuenten doble
+            if all(abs(idx - sel_idx) >= 5 for sel_idx in selected_indices):
+                selected_indices.append(idx)
+                peaks_hz.append(float(freq_axis[idx]))
+                peaks_data.append((float(freq_axis[idx]), float(power)))
+                if len(peaks_hz) >= 2:
+                    break
+
+        # Mantener compatibilidad hacia atrás
+        if len(peaks_hz) > 0:
+            # Seleccionar el pico de mayor potencia como el pico principal
+            peak_idx = int(np.argmax(doppler_power_spectrum))
+            if 30 <= peak_idx <= 34 or doppler_power_spectrum[peak_idx] < 15.0:
+                # Si el mayor es estático, tomamos el primer dinámico
+                mti_doppler = peaks_hz[0]
+            else:
+                mti_doppler = float(freq_axis[peak_idx])
         else:
-            mti_doppler = float(freq_axis[peak_idx])
+            mti_doppler = 0.0
 
         self.doppler_peak_hz = mti_doppler
+        self.doppler_peaks_hz = peaks_hz
         self.estimated_velocity_ms = abs(mti_doppler) * 0.06
 
         # Convert to dB scale
@@ -271,6 +377,8 @@ class WifiSensingEngine:
             "status_str": self.status_str,
             "capture_mode": self.capture_mode,
             "hardware_active": (self.capture_mode == "esp32_serial" and is_hw_active),
+            "doppler_peaks_hz": self.doppler_peaks_hz,
+            "doppler_peaks_data": peaks_data,
             "csi_matrix": np.copy(self.csi_history[-1])
         }
 

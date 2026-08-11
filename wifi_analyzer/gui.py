@@ -24,7 +24,7 @@ from wifi_analyzer.rf_math import (
     analyze_channel_congestion, channel_to_freq, freq_to_channel,
     CHANNELS_2_4GHZ, RECOMMENDED_5GHZ_CHANNELS, DEFAULT_NOISE_FLOOR_DBM
 )
-from wifi_analyzer.scanner import ScanWorker, convert_dbm_to_percent, LinuxIntelSpectralScanner
+from wifi_analyzer.scanner import ScanWorker, convert_dbm_to_percent, LinuxIntelSpectralScanner, get_available_scanner, Esp32SerialScanner
 from wifi_analyzer.sensing import WifiSensingEngine
 
 # Import OpenGL 3D visualizer module safely
@@ -73,6 +73,7 @@ class SpectrumAnalyzerWindow(QMainWindow):
         # Wi-Fi Sensing & Radar Pasivo State
         self.sensing_engine = WifiSensingEngine()
         self.sensing_active = True
+        self.telem_status_label_tab3 = None
 
         # 3D Spatial Engine & Human Avatar Kinematics State
         self.spatial_3d_engine = Spatial3DEngine()
@@ -331,6 +332,12 @@ class SpectrumAnalyzerWindow(QMainWindow):
 
         row2_layout.addStretch()
 
+        row2_layout.addWidget(QLabel("Antena Escáner:"))
+        self.combo_scanner_hw = QComboBox()
+        self.combo_scanner_hw.addItems(["💻 NATIVA (OS Wi-Fi)", "📡 ESP32-S3 (USB)"])
+        self.combo_scanner_hw.currentIndexChanged.connect(self._on_scanner_hw_changed)
+        row2_layout.addWidget(self.combo_scanner_hw)
+
         self.intel_btn = QPushButton("⚡ Intel FFT (Hardware)")
         self.intel_btn.setCheckable(True)
         self.intel_btn.setToolTip("Activa/desactiva la captura espectral por hardware de tu tarjeta Intel AX201")
@@ -497,6 +504,20 @@ class SpectrumAnalyzerWindow(QMainWindow):
         # Redraw existing AP curves
         self._render_spectrum_curves()
 
+    def _on_scanner_hw_changed(self, index: int):
+        if index == 0:
+            self.worker.scanner = get_available_scanner()
+            self.intel_btn.setEnabled(True)
+            self.statusBar().showMessage("Escáner cambiado a: NATIVA (SO)")
+        else:
+            self.worker.scanner = Esp32SerialScanner(self.sensing_engine)
+            # Disable Intel FFT if ESP32 is selected
+            if self.intel_btn.isChecked():
+                self.intel_btn.setChecked(False)
+                self._on_intel_fft_clicked()
+            self.intel_btn.setEnabled(False)
+            self.statusBar().showMessage("Escáner cambiado a: ESP32-S3 (USB)")
+
     def _on_band_changed(self, index: int):
         bands = ["2.4GHz", "5GHz", "Dual"]
         self.current_band = bands[index]
@@ -641,6 +662,8 @@ class SpectrumAnalyzerWindow(QMainWindow):
             self.telem_doppler_label.setText(f"Doppler Pico: {telem['doppler_peak_hz']:.1f} Hz")
             self.telem_vel_label.setText(f"Velocidad: {telem['estimated_velocity_ms']:.2f} m/s")
             self.telem_resp_label.setText(f"Respiración: {telem['breathing_bpm']:.0f} BPM")
+            if hasattr(self, "telem_status_label_tab3") and self.telem_status_label_tab3 is not None:
+                self.telem_status_label_tab3.setText(telem["status_str"])
 
         # Update 3D Spatial Radar (1. Laptop, 2. Router, 3. Red Targets in Motion)
         if hasattr(self, "spatial_3d_engine"):
@@ -663,8 +686,9 @@ class SpectrumAnalyzerWindow(QMainWindow):
                 self.gl_router_node.setData(pos=np.array([[rx, ry, rz]], dtype=np.float32))
 
             # 2. Update 3D Red Moving Targets (Puntos Rojos en Movimiento)
+            doppler_peaks_data = telem.get("doppler_peaks_data", []) if 'telem' in locals() else []
             red_targets, red_trail, red_particles, info = self.spatial_3d_engine.update_targets(
-                self.sensing_engine.csi_history, doppler_hz, max_rssi
+                self.sensing_engine.csi_history, doppler_peaks_data, max_rssi
             )
 
             if hasattr(self, "gl_red_targets_item") and self.gl_red_targets_item is not None:
@@ -680,7 +704,8 @@ class SpectrumAnalyzerWindow(QMainWindow):
                 else:
                     status_str = "🟢 Espacio en Reposo Absoluto (0 Cuerpos en movimiento)"
                 self.lbl_3d_geometry.setText(f"📐 {status_str} | Vel: {info['velocity_ms']:.2f} m/s")
-                self.lbl_3d_confidence.setText(f"🎯 Confianza Radar: {rconf:.0f}% | Banda: {self.current_band} (Intel AX201 MIMO 2x2)")
+                hw_str = "ESP32-S3 (1T1R)" if (telem.get("capture_mode") == "esp32_serial" if 'telem' in locals() else False) else "Intel AX201 MIMO 2x2"
+                self.lbl_3d_confidence.setText(f"🎯 Confianza Radar: {rconf:.0f}% | Banda: {self.current_band} ({hw_str})")
 
     def _on_scan_error(self, err_msg: str):
         self.statusBar().showMessage(f"Error durante el escaneo: {err_msg}")
@@ -980,6 +1005,16 @@ class SpectrumAnalyzerWindow(QMainWindow):
         self.colormap_combo.currentIndexChanged.connect(self._on_colormap_changed)
         ctrl_layout.addWidget(self.colormap_combo)
 
+        ctrl_layout.addSpacing(15)
+        
+        ctrl_layout.addWidget(QLabel("📡 Canal Wi-Fi:"))
+        self.channel_spin = QSpinBox()
+        self.channel_spin.setRange(1, 14)
+        self.channel_spin.setValue(2) # Default firmware channel
+        self.channel_spin.valueChanged.connect(self._on_csi_channel_changed)
+        ctrl_layout.addWidget(self.channel_spin)
+
+        ctrl_layout.addStretch()
 
         self.sensing_play_btn = QPushButton("⏸ Pausar Radar")
         self.sensing_play_btn.setCheckable(True)
@@ -1069,6 +1104,13 @@ class SpectrumAnalyzerWindow(QMainWindow):
         title_lbl.setFont(QFont("Segoe UI", 11, QFont.Weight.Bold))
         title_lbl.setStyleSheet("color: #00ff88;")
         ctrl_layout.addWidget(title_lbl)
+        
+        ctrl_layout.addSpacing(15)
+        
+        self.telem_status_label_tab3 = QLabel("Esperando Inicialización...")
+        self.telem_status_label_tab3.setStyleSheet("font-size: 13px; font-weight: bold; color: #00e5ff;")
+        ctrl_layout.addWidget(self.telem_status_label_tab3)
+
         ctrl_layout.addStretch()
 
         # Camera Preset Buttons
@@ -1201,6 +1243,10 @@ class SpectrumAnalyzerWindow(QMainWindow):
 
         self.doppler_img_item.setLookupTable(cmap.getLookupTable(start=0.0, stop=1.0, alpha=False))
 
+
+    def _on_csi_channel_changed(self, channel: int):
+        self.sensing_engine.set_channel(channel)
+        self.statusBar().showMessage(f"📡 Comando enviado al ESP32: Cambiando al Canal {channel}...")
 
     def _on_colormap_changed(self, index: int):
         self._apply_sensing_colormap()

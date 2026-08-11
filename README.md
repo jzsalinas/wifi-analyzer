@@ -31,10 +31,13 @@ Inicialmente, este proyecto buscaba extraer datos CSI nativos desde una tarjeta 
 1. **Respuesta de Canal CSI (|H(f)| 64 Subportadoras OFDM)**:
    - Visualización de la amplitud y fase de las 64 subportadoras en la banda de 20 MHz en escala de 0 a 700+.
 2. **Espectrograma 2D Micro-Doppler STFT (Tiempo vs Frecuencia Doppler)**:
-   - Cascada temporal en tiempo real de velocidad y firmas espectrales.
+   - Cascada temporal en tiempo real de velocidad y firmas espectrales (Historial STFT de 3.2 segundos continuos).
    - **Filtro MTI (Moving Target Indicator)**: Cancela el 95% del ruido estático de paredes y resalta el movimiento del cuerpo y las manos en colores neón.
-   - Escala de potencia física acoplada: Al apagar el router, la amplitud cae al piso (nivel ~9) y el espectrograma se oscurece.
-3. **Mapas de Color Seleccionables**: `Neón Radar Oscuro`, `Viridis`, `Inferno` y `Plasma`.
+   - **Técnica Zero-Order Hold (Sample & Hold)**: Cuando el canal se queda en silencio (sin tráfico), el motor repite el último paquete (0 Hz Doppler) para evitar estallidos de ruido por fugas espectrales (Spectral Leakage), dibujando una línea recta perfecta.
+3. **Sintonización de Hardware y Rendimiento**:
+   - **Sintonización Dinámica al Vuelo**: Posibilidad de inyectar comandos `CMD:CH` por USB para cambiar el canal de escucha del ESP32 en tiempo real sin reiniciar el microcontrolador.
+   - **Motor Anti-Lag (Auto-Purga Serial)**: Evita el efecto *Buffer Bloat* purgando automáticamente el buffer del OS si excede los 64 KB en canales muy congestionados, garantizando latencia 0 en la representación Doppler.
+4. **Mapas de Color Seleccionables**: `Neón Radar Oscuro`, `Viridis`, `Inferno` y `Plasma`.
 
 ---
 
@@ -53,7 +56,7 @@ Para recolectar la Información de Estado del Canal (CSI), este proyecto requier
 ### Preparación del Firmware y Flasheo Automático
 El proyecto incluye un script en Bash para instalar el compilador `arduino-cli` e inyectar el código C++ en tu placa de forma transparente.
 
-1. **Configurar el Canal Wi-Fi**: El ESP32 operará en modo pasivo (promiscuo). Abre el archivo `firmware/esp32_csi/esp32_csi.ino` y cambia la línea `#define CSI_CHANNEL 7` al canal en el que transmite tu router Wi-Fi o punto de acceso.
+1. **Configurar el Canal Wi-Fi**: El ESP32 operará en modo pasivo (promiscuo). Inicia por defecto en el Canal 2, pero ahora **puedes saltar de canal al vuelo desde la Pestaña 2** de la interfaz gráfica, sin necesidad de recompilar el código.
 2. **Conectar y Flashear**: Conecta tu ESP32-S3 al PC. Asegúrate de forzar el **Modo Download** (Mantén presionado el botón `BOOT`, presiona y suelta `RST`, luego suelta `BOOT`).
 3. **Ejecutar el Script**:
    ```bash

@@ -2,7 +2,7 @@
 #include <esp_wifi.h>
 
 // Wi-Fi Channel to listen on
-#define CSI_CHANNEL 7
+#define CSI_CHANNEL 2
 
 void _csi_rx_cb(void *ctx, wifi_csi_info_t *data) {
     // We only care about the CSI buffer
@@ -56,6 +56,46 @@ void setup() {
 }
 
 void loop() {
-    // The CPU is free; all work is done in the hardware Wi-Fi interrupt callback.
-    delay(1000);
+    if (Serial.available()) {
+        String cmd = Serial.readStringUntil('\n');
+        cmd.trim();
+        if (cmd == "CMD:SCAN") {
+            // Pausar radar CSI
+            esp_wifi_set_csi(false);
+            esp_wifi_set_promiscuous(false);
+            
+            // Ejecutar escaneo activo (bloqueante)
+            int n = WiFi.scanNetworks();
+            
+            for (int i = 0; i < n; ++i) {
+                // Formato: AP_DATA,SSID,RSSI,Canal
+                Serial.print("AP_DATA,");
+                Serial.print(WiFi.SSID(i));
+                Serial.print(",");
+                Serial.print(WiFi.RSSI(i));
+                Serial.print(",");
+                Serial.println(WiFi.channel(i));
+            }
+            Serial.println("SCAN_END");
+            
+            // Reanudar radar CSI
+            esp_wifi_set_promiscuous(true);
+            esp_wifi_set_csi(true);
+        } else if (cmd.startsWith("CMD:CH:")) {
+            int new_chan = cmd.substring(7).toInt();
+            if (new_chan >= 1 && new_chan <= 14) {
+                esp_wifi_set_csi(false);
+                esp_wifi_set_promiscuous(false);
+                
+                esp_wifi_set_channel(new_chan, WIFI_SECOND_CHAN_NONE);
+                
+                esp_wifi_set_promiscuous(true);
+                esp_wifi_set_csi(true);
+                
+                Serial.print("CHANNEL_CHANGED,");
+                Serial.println(new_chan);
+            }
+        }
+    }
+    delay(10);
 }

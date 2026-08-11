@@ -59,6 +59,43 @@ class BaseScanner:
         return []
 
 
+class Esp32SerialScanner(BaseScanner):
+    """
+    Scanner using the connected ESP32-S3 via Serial (sends CMD:SCAN).
+    """
+    def __init__(self, sensing_engine):
+        super().__init__()
+        self.sensing_engine = sensing_engine
+
+    def scan(self) -> List[Dict]:
+        try:
+            raw_aps = self.sensing_engine.request_esp32_scan()
+            
+            ap_list = []
+            index = 0
+            for ap in raw_aps:
+                freq_mhz = channel_to_freq(ap['channel'])
+                band = "5GHz" if ap['channel'] > 14 else "2.4GHz"
+                
+                ap_list.append({
+                    "ssid": ap['ssid'] or "<Oculta>",
+                    "bssid": "esp32:" + str(index),  # ESP32 doesn't return BSSID in our basic FW
+                    "rssi": ap['rssi'],
+                    "signal_percent": convert_dbm_to_percent(ap['rssi']),
+                    "channel": ap['channel'],
+                    "freq_mhz": freq_mhz,
+                    "bandwidth_mhz": 20.0,
+                    "security": "WPA2", # Default assumption
+                    "band": band,
+                    "color": assign_color(index),
+                })
+                index += 1
+            return ap_list
+        except Exception as e:
+            print(f"[Esp32SerialScanner] Error: {e}")
+            return []
+
+
 class LinuxIntelSpectralScanner(BaseScanner):
     """
     Hardware FFT Spectral Scanner for Intel Wi-Fi chipsets (iwlwifi driver: AX200/AX201/AX210).
