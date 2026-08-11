@@ -21,10 +21,10 @@ import queue
 class ESP32CSIReceiver:
     """
     Serial UART Receiver for live ESP32-S3 Wi-Fi Sensing CSI data.
-    Listens on the specified COM/TTY port at high baud rate (e.g. 921600).
+    Listens on the specified COM/TTY port.
     """
 
-    def __init__(self, port: str = "/dev/ttyUSB0", baudrate: int = 921600):
+    def __init__(self, port: str = "/dev/ttyACM0", baudrate: int = 921600):
         self.port = port
         self.baudrate = baudrate
         self.serial_conn = None
@@ -38,9 +38,11 @@ class ESP32CSIReceiver:
         try:
             self.serial_conn = serial.Serial(self.port, self.baudrate, timeout=0.1)
             self.connected = True
+            print(f"[ESP32CSIReceiver] Conectado exitosamente a {self.port} a {self.baudrate} baudios.")
             self._thread = threading.Thread(target=self._read_loop, daemon=True)
             self._thread.start()
-        except Exception:
+        except Exception as e:
+            print(f"[ESP32CSIReceiver] Error al conectar a {self.port}: {e}")
             self.connected = False
 
     def _read_loop(self):
@@ -77,15 +79,18 @@ class ESP32CSIReceiver:
             # Format: I1, Q1, I2, Q2...
             # We reshape to (2, 64) complex
             try:
-                expected_len = 2 * num_subcarriers * 2
-                if len(latest_data) >= expected_len:
-                    samples = latest_data[:expected_len]
-                    i_comp = samples[0::2].reshape(2, num_subcarriers)
-                    q_comp = samples[1::2].reshape(2, num_subcarriers)
-                    return i_comp + 1j * q_comp
-            except Exception:
-                pass
-        return None
+                # El ESP32-S3 suele ser 1T1R (1 antena), es decir 64 subportadoras * 2 (I/Q) = 128 valores
+                # Si tuviera 2 antenas, serían 256 valores.
+                if len(latest_data) >= num_subcarriers * 2:
+                    samples = latest_data[:num_subcarriers * 2]
+                    i_comp = samples[0::2]
+                    q_comp = samples[1::2]
+                    complex_1d = i_comp + 1j * q_comp
+                    
+                    # El motor espera 2 antenas (shape: 2, 64). Duplicamos la data si solo tenemos 1 antena.
+                    return np.vstack([complex_1d, complex_1d])
+            except Exception as e:
+                print(f"[CSI Parse Error] {e}")
 
     def close(self):
         self._stop_event.set()
@@ -110,7 +115,7 @@ class WifiSensingEngine:
         self.time_counter = 0.0
 
         # ESP32-S3 Serial receiver
-        self.esp32_receiver = ESP32CSIReceiver(port="/dev/ttyUSB0", baudrate=921600)
+        self.esp32_receiver = ESP32CSIReceiver(port="/dev/ttyACM0", baudrate=921600)
 
         # Circular buffer for CSI complex history: shape (history_len, num_antennas, num_subcarriers)
         self.num_antennas = 2
@@ -182,10 +187,13 @@ class WifiSensingEngine:
                 self.doppler_peak_hz = float(np.clip(doppler_shift, -50.0, 50.0))
                 self.estimated_velocity_ms = abs(self.doppler_peak_hz) * 0.06
             else:
-                self.status_str = "⚠️ Esperando flujo CSI de ESP32-S3 por Puerto Serie..."
-                csi_frame = np.zeros(self.num_subcarriers, dtype=np.complex128)
-                self.doppler_peak_hz = 0.0
-                self.estimated_velocity_ms = 0.0
+                self.status_str = "⚡ HARDWARE REAL: ESP32-S3 (Escuchando paquetes en Canal 7...)"
+                # REUSE LAST FRAME: Si no llegó un paquete nuevo este milisegundo,
+                # mantenemos el estado del canal anterior para no inyectar ceros (lo cual destruye el STFT)
+                csi_frame = self.csi_history[-1, :, :].copy()
+                # Doppler decae a 0 si no hay paquetes nuevos
+                self.doppler_peak_hz *= 0.9
+                self.estimated_velocity_ms *= 0.9
         # Update CSI history buffer
         self.csi_history = np.roll(self.csi_history, -1, axis=0)
 

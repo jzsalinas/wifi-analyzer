@@ -998,7 +998,7 @@ class SpectrumAnalyzerWindow(QMainWindow):
         self.csi_plot_widget = pg.PlotWidget(title="1. Respuesta de Canal CSI (|H(f)| 64 Subportadoras OFDM)")
         self.csi_plot_widget.setLabel("left", "Amplitud |H(f)|")
         self.csi_plot_widget.setLabel("bottom", "Subportadora OFDM (k)")
-        self.csi_plot_widget.setYRange(0, 1000, padding=0)
+        self.csi_plot_widget.setYRange(0, 200, padding=0)
         self.csi_plot_widget.showGrid(x=True, y=True, alpha=0.3)
         self.csi_curve_item = self.csi_plot_widget.plot(
             pen=pg.mkPen(color="#00ff88", width=2.0),

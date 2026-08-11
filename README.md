@@ -48,7 +48,26 @@ Inicialmente, este proyecto buscaba extraer datos CSI nativos desde una tarjeta 
 
 ## Hardware Soportado: ESP32-S3 (Wi-Fi Sensing)
 
-Para recolectar la Información de Estado del Canal (CSI), este proyecto requiere un microcontrolador **ESP32-S3** conectado vía cable USB (Puerto Serie) a la computadora. El firmware del ESP32 debe estar programado usando `esp-idf` para capturar y enviar la trama `CSI_DATA` por su consola UART (921600 baudios sugeridos).
+Para recolectar la Información de Estado del Canal (CSI), este proyecto requiere un microcontrolador **ESP32-S3** conectado vía cable USB (Puerto Serie) a la computadora. El firmware del ESP32 está diseñado para usar la API nativa de Espressif y enviar la trama CSI pura por consola UART a 921600 baudios.
+
+### Preparación del Firmware y Flasheo Automático
+El proyecto incluye un script en Bash para instalar el compilador `arduino-cli` e inyectar el código C++ en tu placa de forma transparente.
+
+1. **Configurar el Canal Wi-Fi**: El ESP32 operará en modo pasivo (promiscuo). Abre el archivo `firmware/esp32_csi/esp32_csi.ino` y cambia la línea `#define CSI_CHANNEL 7` al canal en el que transmite tu router Wi-Fi o punto de acceso.
+2. **Conectar y Flashear**: Conecta tu ESP32-S3 al PC. Asegúrate de forzar el **Modo Download** (Mantén presionado el botón `BOOT`, presiona y suelta `RST`, luego suelta `BOOT`).
+3. **Ejecutar el Script**:
+   ```bash
+   ./flash_firmware.sh
+   ```
+   (El script otorgará permisos temporales al puerto `/dev/ttyACM0` y compilará/flasheará el firmware sin requerir permisos sudo para las librerías).
+4. Presiona el botón `RST` de tu placa para iniciar el radar.
+
+### Metodología de Prueba de Movimiento (Radar STFT)
+Dado que el ESP32 actúa como un receptor pasivo, necesitas ondas electromagnéticas cruzando la habitación para detectar movimiento:
+- Toma un teléfono móvil y conéctalo a la misma red Wi-Fi (2.4 GHz) cuyo canal configuraste.
+- Genera tráfico continuo reproduciendo un video en 1080p o descargando un archivo grande.
+- Aléjate unos metros del router e interpón tu cuerpo en el camino de la señal.
+- Observa la **Pestaña 2**: El movimiento alterará la fase de la onda portadora y verás nacer firmas espectrales rojas/amarillas (Corrimiento Micro-Doppler) que se desvían de la línea central de 0 Hz cada vez que muevas los brazos o camines.
 
 ---
 
